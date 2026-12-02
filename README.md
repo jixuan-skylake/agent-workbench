@@ -54,6 +54,7 @@
 - [设计索引](design/README.md)：可编辑 Pen 源稿、逐页 PNG 与完整 PDF。
 - [第三方归属](THIRD-PARTY-NOTICES.md)：研究来源与设计资源说明。
 - [开发协作与 CI](CONTRIBUTING.md)：本地检查命令、PR 规则及质量门槛。
+- [首个应用工作包设计](docs/superpowers/specs/2026-12-02-mvp-foundation-design.md)：待批准的桌面技术方向、项目与成员本地闭环；尚未开始应用实现。
 
 当前未选定最终技术栈、未配置供应商凭据，适配器端到端验证尚未完成。研究基于源码阅读，未运行参考应用或实测其流畅度。
 
