@@ -4,8 +4,8 @@
  * A lease grants a one-time project-registration attempt, never file access.
  */
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs";
-import { stat } from "node:fs/promises";
+import { constants, realpath } from "node:fs";
+import { access, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { ResolvedDirectory } from "../coordinator/store.js";
 import type { DirectoryChoice, Result } from "../shared/contracts.js";
@@ -20,7 +20,11 @@ export interface DirectoryIdentity {
   inode: string;
 }
 
-/** Read metadata only. Bigint preserves device and inode precision before IPC. */
+/**
+ * Check directory metadata and effective read/search access without reading its
+ * entries. Match the store's permission test so choosing, committing and
+ * displaying a snapshot agree when a directory is no longer accessible.
+ */
 export async function inspectDirectory(
   selectedPath: string,
 ): Promise<DirectoryIdentity | null> {
@@ -28,6 +32,7 @@ export async function inspectDirectory(
     const canonicalPath = await canonicalize(selectedPath);
     const identity = await stat(canonicalPath, { bigint: true });
     if (!identity.isDirectory()) return null;
+    await access(canonicalPath, constants.R_OK | constants.X_OK);
     return {
       selectedPath,
       canonicalPath,

@@ -13,11 +13,12 @@ import {
   utilityProcess,
 } from "electron";
 import { mkdir } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { isAbsolute, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { methods, WorkbenchBridge } from "./bridge.js";
 import { CoordinatorClient } from "./coordinator-client.js";
 import { DirectoryLeases } from "./directories.js";
+import { loadRendererResources } from "./resources.js";
 
 const applicationName = "Agent Workbench";
 const rendererRoot = join(__dirname, "../renderer");
@@ -27,21 +28,25 @@ const useDevServer =
   !app.isPackaged && process.argv.includes(`--workbench-dev-url=${devURL}`);
 const uiURL = useDevServer ? devURL : pathToFileURL(uiFile).href;
 const testMode = !app.isPackaged && process.env.NODE_ENV === "test";
+const testUserDataPrefix = "--workbench-test-user-data=";
+const testUserData = testMode
+  ? process.argv
+      .find((arg) => arg.startsWith(testUserDataPrefix))
+      ?.slice(testUserDataPrefix.length)
+  : undefined;
+const testHidden =
+  testUserData !== undefined &&
+  process.argv.includes("--workbench-test-hidden");
 let coordinator: CoordinatorClient | undefined;
 let shuttingDown = false;
 let shutdownComplete = false;
 
 function configureStorage(): void {
   app.setName(applicationName);
-  const testPrefix = "--workbench-test-user-data=";
-  const argument = testMode
-    ? process.argv.find((arg) => arg.startsWith(testPrefix))
-    : undefined;
-  if (argument) {
-    const directory = argument.slice(testPrefix.length);
-    if (!isAbsolute(directory))
+  if (testUserData !== undefined) {
+    if (!isAbsolute(testUserData))
       throw new Error("Test userData path must be absolute.");
-    app.setPath("userData", directory);
+    app.setPath("userData", testUserData);
   }
 }
 
@@ -73,6 +78,7 @@ function createWindow(bridge: WorkbenchBridge): void {
     width: 1200,
     height: 800,
     title: applicationName,
+    show: !testHidden,
     webPreferences: {
       preload: join(__dirname, "../preload/preload.cjs"),
       contextIsolation: true,
@@ -95,25 +101,23 @@ function createWindow(bridge: WorkbenchBridge): void {
   });
 }
 
-/**
- * Resource requests are confined to this build's renderer directory. A local
- * file origin alone can be broader than that directory, depending on Chromium.
- * Main document IPC uses a stricter, exact URL check in WorkbenchBridge.
- */
-function approvedResource(input: string): boolean {
-  try {
-    const url = new URL(input);
-    if (useDevServer) return url.origin === new URL(devURL).origin;
-    const asset = relative(rendererRoot, fileURLToPath(url));
-    return asset !== "" && !isAbsolute(asset) && asset.split(sep)[0] !== "..";
-  } catch {
-    return false;
-  }
-}
-
 async function start(): Promise<void> {
   const userData = app.getPath("userData");
   await mkdir(userData, { recursive: true, mode: 0o700 });
+  if (shuttingDown) return;
+
+  const approvedResource = useDevServer
+    ? async (input: string) => {
+        try {
+          return new URL(input).origin === new URL(devURL).origin;
+        } catch {
+          return false;
+        }
+      }
+    : await loadRendererResources(
+        rendererRoot,
+        join(__dirname, "../renderer-manifest.json"),
+      );
   if (shuttingDown) return;
 
   const rendererSession = session.defaultSession;
@@ -123,7 +127,9 @@ async function start(): Promise<void> {
   rendererSession.setPermissionCheckHandler(() => false);
   rendererSession.on("will-download", (event) => event.preventDefault());
   rendererSession.webRequest.onBeforeRequest((request, respond) => {
-    respond({ cancel: !approvedResource(request.url) });
+    void approvedResource(request.url).then((approved) =>
+      respond({ cancel: !approved }),
+    );
   });
 
   const worker = utilityProcess.fork(
@@ -177,9 +183,22 @@ if (!app.requestSingleInstanceLock()) {
     event.preventDefault();
     if (shuttingDown) return;
     shuttingDown = true;
-    void coordinator.close().finally(() => {
-      shutdownComplete = true;
-      app.quit();
+    void coordinator.close().then(({ exitObserved }) => {
+      if (exitObserved) {
+        shutdownComplete = true;
+        app.quit();
+      } else {
+        // Retain the single-instance lock while the old utility may still own
+        // the database. A later Quit only retries cleanup of that same handle.
+        shuttingDown = false;
+        console.warn(
+          "[workbench] SERVICE_UNAVAILABLE utility-exit-unconfirmed",
+        );
+        dialog.showErrorBox(
+          applicationName,
+          "尚未确认本地协调进程已退出。工作台保持停用，请再次退出应用以重试，完整退出后再重新打开。",
+        );
+      }
     });
   });
   void app

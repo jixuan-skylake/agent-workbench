@@ -124,14 +124,30 @@ export interface DirectoryChoice {
   displayPath: string;
 }
 
+/** Recover a committed receipt after an unknown result. This option cannot write. */
+export interface RecoveryOptions {
+  recoveryOnly: true;
+}
+
+type OptionalRecovery = [] | [options: RecoveryOptions];
+
 /** This surface is a typed caller aid. Receivers validate every runtime request. */
 export interface WorkbenchAPI {
-  registerConnection(input: RegisterConnection): Promise<Result<Connection>>;
+  registerConnection(
+    input: RegisterConnection,
+    ...recovery: OptionalRecovery
+  ): Promise<Result<Connection>>;
   listConnections(): Promise<Result<Connection[]>>;
   chooseDirectory(): Promise<Result<DirectoryChoice | null>>;
-  createProject(input: CreateProject): Promise<Result<ProjectSnapshot>>;
+  createProject(
+    input: CreateProject,
+    ...recovery: OptionalRecovery
+  ): Promise<Result<ProjectSnapshot>>;
   listProjects(): Promise<Result<Project[]>>;
   getProject(input: GetProject): Promise<Result<ProjectSnapshot>>;
-  addMember(input: AddMember): Promise<Result<AddMemberOutcome>>;
+  addMember(
+    input: AddMember,
+    ...recovery: OptionalRecovery
+  ): Promise<Result<AddMemberOutcome>>;
   listEvents(input: ListEvents): Promise<Result<Event[]>>;
 }

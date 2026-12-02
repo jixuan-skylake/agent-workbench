@@ -5,11 +5,12 @@
  * results. A successful handshake means all database startup checks finished.
  */
 import { isAbsolute } from "node:path";
-import type { Result, StoredProjectSnapshot } from "../shared/contracts.js";
+import type { Result } from "../shared/contracts.js";
 import type {
   CoordinatorCommands,
   WorkerRuntime,
 } from "../main/coordinator-client.js";
+import { validateGetProject } from "../shared/validation.js";
 import { WorkbenchStore, WorkbenchStoreStartupError } from "./store.js";
 
 type Method = keyof CoordinatorCommands;
@@ -22,13 +23,10 @@ function operations(store: WorkbenchStore): {
   return {
     registerConnection: (input) => store.registerConnection(input),
     listConnections: () => store.listConnections(),
-    lookupCreateReceipt: (requestId, input) =>
-      // Store checks the command operation/digest before returning a receipt,
-      // so this typed route can only return a previously stored create result.
-      (store.lookupReceipt(
-        requestId,
-        input,
-      ) as Result<StoredProjectSnapshot> | null) ?? { ok: true, value: null },
+    lookupReceipt: (command) =>
+      (store.lookupReceipt(command.requestId, command) as Result<
+        CoordinatorCommands["lookupReceipt"][1]
+      > | null) ?? { ok: true, value: null },
     createProject: (input, directory) => store.createProject(input, directory),
     listProjects: () => store.listProjects(),
     getProject: (input) => store.getProject(input),
@@ -49,6 +47,23 @@ const storageFailure = {
   ok: false,
   error: { code: "STORAGE_ERROR", message: "本地记录暂时无法保存或读取。" },
 } as const;
+
+/** Emit operation and validated IDs only, even when a native exception carries sensitive details. */
+function logStorageFailure(method: Method, input: unknown): void {
+  const ids: { projectId?: string; requestId?: string } = {};
+  if (input !== null && typeof input === "object") {
+    for (const key of ["projectId", "requestId"] as const) {
+      const parsed = validateGetProject({
+        projectId: Object.getOwnPropertyDescriptor(input, key)?.value,
+      });
+      if (parsed.ok) ids[key] = parsed.value.projectId;
+    }
+  }
+  console.warn(
+    "[workbench]",
+    JSON.stringify({ code: "STORAGE_ERROR", operation: method, ...ids }),
+  );
+}
 
 function start(): void {
   const port = process.parentPort;
@@ -97,8 +112,11 @@ function start(): void {
       try {
         if (method === "close") closing = true;
         const result = handler(...data.args);
+        if (!result.ok && result.error.code === "STORAGE_ERROR")
+          logStorageFailure(method, data.args[0]);
         port.postMessage({ id, result });
       } catch {
+        logStorageFailure(method, data.args[0]);
         // Do not expose a native error, stack, SQL or internal path.
         port.postMessage({ id, result: storageFailure });
       }

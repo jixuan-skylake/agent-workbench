@@ -51,7 +51,7 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
       - name: Install npm dependencies from the lockfile
-        run: npm ci
+        run: npm ci --ignore-scripts --registry=https://registry.npmjs.org
       - name: Check TypeScript types
         run: npm run typecheck
       - name: Lint TypeScript and JavaScript
@@ -60,7 +60,7 @@ jobs:
         run: npm run format:check
       - name: Run the domain tests with real SQLite
         run: npm run test:unit
-      - name: Build the domain package
+      - name: Build the desktop app and isolated SQLite binding
         run: npm run build
       - name: Check whitespace errors
         run: git diff --check HEAD^ HEAD

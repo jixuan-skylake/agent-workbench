@@ -21,6 +21,7 @@ import { URL, fileURLToPath } from "node:url";
 import { rebuild } from "@electron/rebuild";
 import { build } from "esbuild";
 import { extract } from "tar";
+import { publishRendererResources } from "./renderer-resources.mjs";
 
 /* global fetch, AbortSignal */
 
@@ -131,9 +132,9 @@ try {
   await rebuildWithVerifiedHeaders();
 
   const nativeOutput = join(dist, "native", "electron");
-  const rendererOutput = join(dist, "renderer");
+  const rendererStage = join(staging, "renderer");
   await mkdir(nativeOutput, { recursive: true });
-  await mkdir(rendererOutput, { recursive: true });
+  await mkdir(rendererStage);
   await copyFile(
     join(stagedSqlite, "build", "Release", "better_sqlite3.node"),
     join(nativeOutput, "better_sqlite3.node"),
@@ -158,12 +159,13 @@ try {
   });
   await copyFile(
     join(root, "src/main/window.html"),
-    join(rendererOutput, "index.html"),
+    join(rendererStage, "index.html"),
   );
   await copyFile(
     join(root, "src/main/window-status.js"),
-    join(rendererOutput, "window-status.js"),
+    join(rendererStage, "window-status.js"),
   );
+  await publishRendererResources(rendererStage, dist);
 } finally {
   await rm(staging, { recursive: true, force: true });
 }

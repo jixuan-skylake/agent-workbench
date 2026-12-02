@@ -19,6 +19,20 @@ import type {
   StoredProjectSnapshot,
 } from "../shared/contracts.js";
 
+import type { PublicCommand } from "../shared/validation.js";
+
+export type ReceiptValue<T extends PublicCommand> = T extends {
+  op: "registerConnection";
+}
+  ? Connection
+  : T extends { op: "createProject" }
+    ? StoredProjectSnapshot
+    : AddMemberOutcome;
+
+export interface CoordinatorCloseResult {
+  exitObserved: boolean;
+}
+
 export interface WorkerRuntime {
   arch: string;
   node: string;
@@ -30,9 +44,9 @@ export interface WorkerRuntime {
 export interface CoordinatorCommands {
   registerConnection: [args: [RegisterConnection], value: Connection];
   listConnections: [args: [], value: Connection[]];
-  lookupCreateReceipt: [
-    args: [string, { op: "createProject" } & CreateProject],
-    value: StoredProjectSnapshot | null,
+  lookupReceipt: [
+    args: [PublicCommand],
+    value: ReceiptValue<PublicCommand> | null,
   ];
   createProject: [
     args: [CreateProject, ResolvedDirectory],
@@ -49,6 +63,8 @@ type Method = keyof CoordinatorCommands;
 type AnyResult = Result<unknown>;
 const timeoutMs = 10_000;
 const closeTimeoutMs = 1_500;
+const exitWaitMs = 500;
+const terminationAttempts = 2;
 
 interface Transport {
   postMessage(message: unknown): boolean | void;
@@ -69,7 +85,7 @@ function unavailable(outcomeUnknown = false): Result<never> {
     error: {
       code: "SERVICE_UNAVAILABLE",
       message: outcomeUnknown
-        ? "操作结果未知。请完整重启工作台后使用同一请求恢复记录。"
+        ? "操作结果未知。请完整重启工作台后查询同一请求的回执。"
         : "本地协调服务不可用，请完整重启工作台。",
       ...(outcomeUnknown ? { reason: "outcome-unknown" } : {}),
     },
@@ -97,15 +113,22 @@ export class CoordinatorClient {
   readonly #startupTimer: NodeJS.Timeout;
   #started = false;
   #terminal: Result<never> | undefined;
-  #closing: Promise<void> | undefined;
+  readonly #exit = Promise.withResolvers<void>();
+  #exitObserved = false;
+  #cleanup: Promise<void> | undefined;
+  #closing: Promise<CoordinatorCloseResult> | undefined;
 
   constructor(private readonly transport: Transport) {
     this.#startupTimer = setTimeout(() => this.#stop(true), timeoutMs);
     transport.on("message", (message) => this.#receive(message));
-    transport.on("exit", () => this.#stop(false));
+    transport.on("exit", () => {
+      this.#exitObserved = true;
+      this.#exit.resolve();
+      this.#stop(false);
+    });
     // Electron follows a fatal V8 error with exit. Do not read or log the
     // diagnostic report, as it can contain process and local machine details.
-    transport.on("error", () => this.#stop(false));
+    transport.on("error", () => this.#stop(true));
   }
 
   ready(): Promise<Result<WorkerRuntime>> {
@@ -126,17 +149,52 @@ export class CoordinatorClient {
     >;
   }
 
-  close(): Promise<void> {
-    this.#closing ??= this.#closeOnce();
-    return this.#closing;
+  close(): Promise<CoordinatorCloseResult> {
+    // Concurrent quit attempts share cleanup. After an unconfirmed result the
+    // same process handle may be retried, but command admission stays closed.
+    return (this.#closing ??= this.#closeOnce().finally(() => {
+      this.#closing = undefined;
+    }));
   }
 
-  async #closeOnce(): Promise<void> {
-    if (this.#terminal) return;
-    // Try the close RPC even while starting. A worker awaiting SQLite open
-    // processes it only after its handshake, and cleanup is still bounded.
-    await this.#send("close", [], closeTimeoutMs);
-    this.#stop(true);
+  async #closeOnce(): Promise<CoordinatorCloseResult> {
+    if (!this.#terminal) {
+      // A starting worker can receive close after opening SQLite. Wait for its
+      // acknowledgement when possible, then verify actual process exit below.
+      await this.#send("close", [], closeTimeoutMs);
+    }
+    this.#stop(false);
+    await this.#terminate();
+    return { exitObserved: this.#exitObserved };
+  }
+
+  #terminate(): Promise<void> {
+    return (this.#cleanup ??= this.#terminateOnce().finally(() => {
+      this.#cleanup = undefined;
+    }));
+  }
+
+  async #terminateOnce(): Promise<void> {
+    for (
+      let attempt = 0;
+      attempt < terminationAttempts && !this.#exitObserved;
+      attempt++
+    ) {
+      try {
+        // Both true and false can precede exit. Only the owned utility
+        // process's event can confirm it no longer holds the database.
+        this.transport.kill();
+      } catch {
+        // A failed request still leaves exit unconfirmed. Stay bounded below.
+      }
+      const timeout = Promise.withResolvers<void>();
+      const timer = setTimeout(timeout.resolve, exitWaitMs);
+      try {
+        await Promise.race([this.#exit.promise, timeout.promise]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
   }
 
   #send(method: Method, args: unknown[], timeout: number): Promise<AnyResult> {
@@ -191,6 +249,6 @@ export class CoordinatorClient {
       pending.resolve(unavailable(true));
     }
     this.#pending.clear();
-    if (kill) this.transport.kill();
+    if (kill) void this.#terminate();
   }
 }

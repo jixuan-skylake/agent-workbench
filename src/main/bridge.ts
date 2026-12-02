@@ -4,7 +4,7 @@
  * binds the native directory chooser result to that page until it is replaced,
  * consumed or expired. Persistent receipt authorization is intentionally wider.
  */
-import type { CoordinatorClient } from "./coordinator-client.js";
+import type { CoordinatorClient, ReceiptValue } from "./coordinator-client.js";
 import {
   DirectoryLeases,
   inspectDirectory,
@@ -23,6 +23,8 @@ import {
   validateGetProject,
   validateListEvents,
   validateRegisterConnection,
+  validateRecoveryOptions,
+  type PublicCommand,
 } from "../shared/validation.js";
 
 export const methods = [
@@ -64,6 +66,14 @@ const forbidden = {
 const invalidArgs = {
   ok: false,
   error: { code: "VALIDATION_ERROR", message: "请求参数数量无效。" },
+} as const;
+const missingReceipt = {
+  ok: false,
+  error: {
+    code: "NOT_FOUND",
+    reason: "receipt-not-found",
+    message: "未找到已提交的回执，本次查询没有创建或修改记录。",
+  },
 } as const;
 const directoryUnavailable = {
   ok: false,
@@ -137,21 +147,37 @@ export class WorkbenchBridge {
       method === "chooseDirectory" ||
       method === "listProjects" ||
       method === "listConnections";
-    if (args.length !== (noArgs ? 0 : 1)) return invalidArgs;
+    const write =
+      method === "registerConnection" ||
+      method === "createProject" ||
+      method === "addMember";
+    const recovery = write && args.length === 2;
+    if (recovery) {
+      const options = validateRecoveryOptions(args[1]);
+      if (!options.ok) return options;
+    } else if (args.length !== (noArgs ? 0 : 1)) {
+      return invalidArgs;
+    }
     switch (method) {
       case "chooseDirectory":
         return this.#choose(source.sender, state);
       case "registerConnection": {
         const parsed = validateRegisterConnection(args[0]);
-        return parsed.ok ? this.coordinator.call(method, parsed.value) : parsed;
+        if (!parsed.ok) return parsed;
+        return recovery
+          ? this.#recover({ op: method, ...parsed.value })
+          : this.coordinator.call(method, parsed.value);
       }
       case "listConnections":
         return this.coordinator.call(method);
       case "createProject": {
         const parsed = validateCreateProject(args[0]);
-        return parsed.ok
-          ? this.#create(source.sender, state, parsed.value)
-          : parsed;
+        if (!parsed.ok) return parsed;
+        return recovery
+          ? this.#withDirectory(
+              await this.#recover({ op: method, ...parsed.value }),
+            )
+          : this.#create(source.sender, state, parsed.value);
       }
       case "listProjects":
         return this.coordinator.call(method);
@@ -165,7 +191,10 @@ export class WorkbenchBridge {
       }
       case "addMember": {
         const parsed = validateAddMember(args[0]);
-        return parsed.ok ? this.coordinator.call(method, parsed.value) : parsed;
+        if (!parsed.ok) return parsed;
+        return recovery
+          ? this.#recover({ op: method, ...parsed.value })
+          : this.coordinator.call(method, parsed.value);
       }
       case "listEvents": {
         const parsed = validateListEvents(args[0]);
@@ -216,17 +245,32 @@ export class WorkbenchBridge {
     };
   }
 
-  #lookup(input: CreateProject) {
-    return this.coordinator.call("lookupCreateReceipt", input.requestId, {
-      op: "createProject",
-      ...input,
-    });
+  #lookup<T extends PublicCommand>(
+    command: T,
+  ): Promise<Result<ReceiptValue<T> | null>> {
+    // The store rejects a different operation or payload before returning a
+    // receipt. The discriminant therefore identifies the stored result type.
+    return this.coordinator.call("lookupReceipt", command) as Promise<
+      Result<ReceiptValue<T> | null>
+    >;
+  }
+
+  async #recover<T extends PublicCommand>(
+    command: T,
+  ): Promise<Result<ReceiptValue<T>>> {
+    // Recovery is independent of the first-write queue and lease ownership.
+    // Only a committed receipt can succeed. A miss never invokes a write.
+    const result = await this.#lookup(command);
+    if (!result.ok) return result;
+    return result.value === null
+      ? missingReceipt
+      : { ok: true, value: result.value };
   }
 
   async #readOtherOwnerReceipt(
     input: CreateProject,
   ): Promise<Result<ProjectSnapshot>> {
-    const receipt = await this.#lookup(input);
+    const receipt = await this.#lookup({ op: "createProject", ...input });
     if (!receipt.ok) return receipt;
     return receipt.value === null
       ? forbidden
@@ -280,7 +324,7 @@ export class WorkbenchBridge {
     state: WindowOwner,
     input: CreateProject,
   ): Promise<Result<ProjectSnapshot>> {
-    const receipt = await this.#lookup(input);
+    const receipt = await this.#lookup({ op: "createProject", ...input });
     if (!receipt.ok) return receipt;
     if (receipt.value)
       return this.#withDirectory({ ok: true, value: receipt.value });

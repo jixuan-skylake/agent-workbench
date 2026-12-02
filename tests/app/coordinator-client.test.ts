@@ -107,7 +107,53 @@ it("requests close before killing, with bounded cleanup when the worker is silen
     expect.objectContaining({ method: "close", args: [] }),
   );
   expect(transport.kill).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(1500);
-  await closing;
+  await vi.advanceTimersByTimeAsync(2500);
+  await expect(closing).resolves.toEqual({ exitObserved: false });
+  expect(transport.kill).toHaveBeenCalledTimes(2);
+});
+
+it("reports unconfirmed cleanup when kill returns false and lets a later close confirm exit", async () => {
+  vi.useFakeTimers();
+  const transport = new Transport();
+  transport.kill.mockReturnValue(false);
+  const client = new CoordinatorClient(transport);
+  transport.ready();
+  const closing = client.close();
+  await vi.advanceTimersByTimeAsync(4000);
+  await expect(closing).resolves.toEqual({ exitObserved: false });
+  expect(transport.kill).toHaveBeenCalledTimes(2);
+  const retry = client.close();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(transport.kill).toHaveBeenCalledTimes(3);
+  transport.emit("exit", 0);
+  await expect(retry).resolves.toEqual({ exitObserved: true });
+  await expect(client.call("listProjects")).resolves.toMatchObject({
+    ok: false,
+    error: { code: "SERVICE_UNAVAILABLE" },
+  });
+});
+
+it("waits for the exit event after a successful kill request", async () => {
+  vi.useFakeTimers();
+  const transport = new Transport();
+  const client = new CoordinatorClient(transport);
+  transport.ready();
+  let finished = false;
+  const closing = client.close().then((result) => {
+    finished = true;
+    return result;
+  });
+  await vi.advanceTimersByTimeAsync(1550);
   expect(transport.kill).toHaveBeenCalledTimes(1);
+  expect(finished).toBe(false);
+  transport.emit("exit", 0);
+  await expect(closing).resolves.toEqual({ exitObserved: true });
+});
+
+it("treats an exit before cleanup as already observed and does not issue a kill", async () => {
+  const transport = new Transport();
+  const client = new CoordinatorClient(transport);
+  transport.emit("exit", 1);
+  await expect(client.close()).resolves.toEqual({ exitObserved: true });
+  expect(transport.kill).not.toHaveBeenCalled();
 });

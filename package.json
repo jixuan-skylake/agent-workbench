@@ -9,8 +9,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src tests/app eslint.config.mjs vitest.config.ts scripts/build-app.mjs",
-    "format:check": "prettier --check package.json tsconfig.json eslint.config.mjs vitest.config.ts scripts/build-app.mjs src tests/app",
+    "lint": "eslint src tests/app eslint.config.mjs vitest.config.ts scripts/build-app.mjs scripts/renderer-resources.mjs",
+    "format:check": "prettier --check package.json tsconfig.json eslint.config.mjs vitest.config.ts scripts/build-app.mjs scripts/renderer-resources.mjs src tests/app",
     "test:unit": "vitest run",
     "test:electron": "node tests/app/electron-smoke.mjs",
     "build": "node scripts/build-app.mjs",

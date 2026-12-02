@@ -29,6 +29,23 @@ git diff --cached --check
 
 检查器以 Git 索引确定文件集合及内容，读取暂存区 blob，不使用尚未暂存的修改来替代待提交版本。新增或修改文档、链接目标、脚本或资产后，先用 `git add` 把拟交付版本纳入索引，再运行仓库检查；不必先提交。不要为了让链接通过而提交运行数据或秘密。检查器及测试隔离调用者的 Git 环境变量，避免重定向到其它索引。
 
+## 桌面应用本地检查
+
+使用 `.node-version` 固定的 Node，在全新检出中按与 CI 相同的命令安装和验证：
+
+```bash
+npm ci --ignore-scripts --registry=https://registry.npmjs.org
+npm run typecheck
+npm run lint
+npm run format:check
+npm run test:unit
+npm run build
+npm run test:electron
+npm audit --registry=https://registry.npmjs.org
+```
+
+Node 测试使用锁定的 better-sqlite3 包内预构建模块，跳过依赖安装脚本可避免其隐式 node-gyp 请求额外的 Node 头文件。桌面构建使用已校验的 Electron 头文件在隔离目录编译另一个绑定。Electron 烟测首次启动由固定的 Electron npm 包下载本机应用二进制并核对发行包校验和，使用独立测试数据目录。[npm 安装选项](https://docs.npmjs.com/cli/v11/commands/npm-ci/#ignore-scripts)
+
 ## 当前 CI 做什么
 
 工作流：[repository-quality.yml](.github/workflows/repository-quality.yml)。PR、main 更新和手动运行时，在 Ubuntu 24.04 与 macOS 15 执行相同门槛：

@@ -9,12 +9,14 @@ import { Buffer } from "node:buffer";
 import console from "node:console";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  chmod,
   copyFile,
   mkdir,
   mkdtemp,
   readFile,
   rename,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -37,13 +39,17 @@ function check(name) {
   console.log(`PASS ${name}`);
 }
 
-async function launch(directory) {
+async function launch(directory, appRoot = root) {
   await mkdir(directory, { recursive: true });
   running = await electron.launch({
     executablePath: electronPath,
-    args: [root, `--workbench-test-user-data=${directory}`],
+    args: [
+      appRoot,
+      `--workbench-test-user-data=${directory}`,
+      "--workbench-test-hidden",
+    ],
     chromiumSandbox: true,
-    cwd: root,
+    cwd: appRoot,
     env: { ...process.env, NODE_ENV: "test" },
     timeout: 20_000,
   });
@@ -57,6 +63,176 @@ async function exit() {
     await running.close();
     running = undefined;
   }
+}
+
+/**
+ * These helpers read counts from the smoke ledger only. Comparing every durable
+ * table before and after a recovery request rules out hidden event or receipt writes.
+ */
+function ledgerCounts() {
+  const db = new Database(join(userData, "workbench.sqlite3"), {
+    readonly: true,
+  });
+  try {
+    return [
+      "connections",
+      "projects",
+      "project_members",
+      "events",
+      "command_receipts",
+    ].map(
+      (table) =>
+        db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get().count,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+const ask = (page, method, input, recovery = false) =>
+  page.evaluate(
+    ({ method, input, recovery }) =>
+      recovery
+        ? window.workbench[method](input, { recoveryOnly: true })
+        : window.workbench[method](input),
+    { method, input, recovery },
+  );
+
+async function checkMissingReceipt(page, method, input) {
+  const counts = ledgerCounts();
+  const result = await ask(page, method, input, true);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, "NOT_FOUND");
+  assert.equal(result.error.reason, "receipt-not-found");
+  assert.deepEqual(ledgerCounts(), counts);
+}
+
+/** Trigger a real SQLite timeout on an owned ledger and inspect the worker log. */
+async function checkRuntimeDiagnostic(page) {
+  const pending = Promise.withResolvers();
+  const diagnostic = /\[workbench\] (\{[^\n]+\})/;
+  let lines = "";
+  const stderr = running.process().stderr;
+  const onData = (chunk) => {
+    lines = (lines + chunk.toString()).slice(-4096);
+    const match = lines.match(diagnostic);
+    if (match) pending.resolve(match[1]);
+  };
+  stderr.on("data", onData);
+  const secretFixture = "模拟内容勿写入诊断";
+  const requestId = randomUUID();
+  const lock = new Database(join(userData, "workbench.sqlite3"), {
+    fileMustExist: true,
+  });
+  try {
+    lock.exec("BEGIN IMMEDIATE");
+    const result = await ask(page, "registerConnection", {
+      requestId,
+      name: secretFixture,
+      provider: "codex",
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, "STORAGE_ERROR");
+    const timer = setTimeout(
+      () => pending.reject(new Error("Missing storage operation diagnostic")),
+      1000,
+    );
+    try {
+      const log = await pending.promise;
+      assert.deepEqual(JSON.parse(log), {
+        code: "STORAGE_ERROR",
+        operation: "registerConnection",
+        requestId,
+      });
+      assert.equal(
+        log.includes(secretFixture) ||
+          log.includes(userData) ||
+          log.includes("SQLITE_BUSY"),
+        false,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  } finally {
+    if (lock.inTransaction) lock.exec("ROLLBACK");
+    lock.close();
+    stderr.off("data", onData);
+  }
+  check(
+    "real database busy diagnostic emits the safe operation and request ID",
+  );
+}
+
+/** Copy only known built assets into an isolated app. No working artifacts are changed. */
+async function checkRendererManifest() {
+  const appRoot = join(area, "resource-app");
+  const fixtureRoot = join(appRoot, "dist", "renderer");
+  for (const name of [
+    "main",
+    "coordinator",
+    "preload",
+    "native/electron",
+    "renderer",
+  ]) {
+    await mkdir(join(appRoot, "dist", name), { recursive: true });
+  }
+  for (const name of [
+    "main/main.cjs",
+    "coordinator/worker.cjs",
+    "preload/preload.cjs",
+    "native/electron/better_sqlite3.node",
+    "renderer/index.html",
+    "renderer/window-status.js",
+    "renderer-manifest.json",
+  ]) {
+    await copyFile(join(root, "dist", name), join(appRoot, "dist", name));
+  }
+  await writeFile(
+    join(appRoot, "package.json"),
+    JSON.stringify({
+      name: "workbench-resource-smoke",
+      main: "dist/main/main.cjs",
+    }),
+  );
+  await symlink(join(root, "node_modules"), join(appRoot, "node_modules"));
+  const asset = join(fixtureRoot, "window-status.js");
+  const historical = join(fixtureRoot, "historical.js");
+  const outside = join(area, "outside-status.js");
+  await writeFile(outside, "globalThis.__outsideFixtureLoaded = true;");
+  await writeFile(historical, "globalThis.__historicalFixtureLoaded = true;");
+  const page = await launch(join(area, "resource-ledger"), appRoot);
+  await page.waitForFunction(
+    () => document.querySelector('[role="status"]').textContent === "",
+  );
+  const scriptLoaded = (url) =>
+    page.evaluate(
+      (src) =>
+        new Promise((resolve) => {
+          const script = document.createElement("script");
+          script.onload = () => resolve(true);
+          script.onerror = () => resolve(false);
+          script.src = src;
+          document.head.append(script);
+        }),
+      url,
+    );
+  assert.equal(await scriptLoaded(pathToFileURL(historical).href), false);
+  // This approved filename still exists, but its replacement points outside
+  // the asset tree. The web request must recheck realpath for every load.
+  await rename(asset, join(fixtureRoot, "original-fixture.js"));
+  await symlink(outside, asset);
+  assert.equal(
+    await scriptLoaded(pathToFileURL(asset).href + "?fresh=1"),
+    false,
+  );
+  assert.deepEqual(
+    await readFile(historical, "utf8"),
+    "globalThis.__historicalFixtureLoaded = true;",
+  );
+  await exit();
+  check(
+    "real renderer loads current assets and denies unlisted history and listed symlink escapes",
+  );
 }
 
 async function checkBadLedger(directory, reason, prepare) {
@@ -108,6 +284,7 @@ try {
         allowRunningInsecureContent,
       },
       userData: app.getPath("userData"),
+      visible: window.isVisible(),
       bypass:
         process.argv.includes("--no-sandbox") ||
         app.commandLine.hasSwitch("no-sandbox"),
@@ -121,6 +298,7 @@ try {
     };
   });
   assert.equal(windowOptions.userData, userData);
+  assert.equal(windowOptions.visible, false);
   assert.equal(windowOptions.bypass, false);
   assert.deepEqual(windowOptions.options, {
     contextIsolation: true,
@@ -223,17 +401,17 @@ try {
     () => document.querySelector('[role="status"]').textContent === "",
   );
   check(
-    "production utilityProcess returns an empty SQLite ledger and visible shell finishes startup",
+    "production utilityProcess returns an empty SQLite ledger and the hidden test window finishes startup",
   );
 
-  const registration = await page.evaluate(
-    (input) => window.workbench.registerConnection(input),
-    {
-      requestId: randomUUID(),
-      name: "合成连接",
-      provider: "codex",
-    },
-  );
+  await checkRuntimeDiagnostic(page);
+  const registerInput = {
+    requestId: randomUUID(),
+    name: "合成连接",
+    provider: "codex",
+  };
+  await checkMissingReceipt(page, "registerConnection", registerInput);
+  const registration = await ask(page, "registerConnection", registerInput);
   assert.equal(registration.ok, true);
   const connection = registration.value;
   assert.equal(connection.status, "unverified");
@@ -244,6 +422,17 @@ try {
       filePaths: [filePath],
     });
   }, selected);
+  if (process.getuid?.() !== 0) {
+    await chmod(selected, 0o000);
+    try {
+      const denied = await page.evaluate(() =>
+        window.workbench.chooseDirectory(),
+      );
+      assert.equal(denied.error.code, "DIRECTORY_UNAVAILABLE");
+    } finally {
+      await chmod(selected, 0o700);
+    }
+  }
   const choice = await page.evaluate(() => window.workbench.chooseDirectory());
   assert.equal(choice.ok, true);
   assert.equal(choice.value.displayPath, selected);
@@ -269,6 +458,16 @@ try {
   const current = await page.evaluate(() => window.workbench.chooseDirectory());
   assert.equal(current.ok, true);
   const input = { ...staleInput, directoryToken: current.value.token };
+  await checkMissingReceipt(page, "createProject", input);
+  if (process.getuid?.() !== 0) {
+    await chmod(selected, 0o000);
+    try {
+      const denied = await ask(page, "createProject", input);
+      assert.equal(denied.error.code, "DIRECTORY_UNAVAILABLE");
+    } finally {
+      await chmod(selected, 0o700);
+    }
+  }
   const created = await page.evaluate(
     (data) => window.workbench.createProject(data),
     input,
@@ -292,6 +491,56 @@ try {
   );
   check(
     "production utility performs durable writes and returns one create receipt/event",
+  );
+
+  const get = () =>
+    ask(page, "getProject", { projectId: created.value.project.id });
+  const recovered = () => ask(page, "createProject", input, true);
+  if (process.getuid?.() !== 0) {
+    await chmod(selected, 0o000);
+    try {
+      assert.equal((await get()).value.directoryStatus, "unavailable");
+      assert.equal((await recovered()).value.directoryStatus, "unavailable");
+    } finally {
+      await chmod(selected, 0o700);
+    }
+    assert.equal((await get()).value.directoryStatus, "available");
+    assert.equal((await recovered()).value.directoryStatus, "available");
+    check(
+      "real EACCES and restored permission agree for choice, submission and both snapshots",
+    );
+  }
+
+  const other = await ask(page, "registerConnection", {
+    requestId: randomUUID(),
+    name: "合成测试角色",
+    provider: "codex",
+  });
+  assert.equal(other.ok, true);
+  const add = {
+    requestId: randomUUID(),
+    projectId: created.value.project.id,
+    connectionId: other.value.id,
+    name: "验证",
+    role: "tester",
+  };
+  await checkMissingReceipt(page, "addMember", add);
+  const added = await ask(page, "addMember", add);
+  assert.equal(added.ok, true);
+  const beforeRecovery = ledgerCounts();
+  assert.deepEqual(
+    await ask(page, "registerConnection", registerInput, true),
+    registration,
+  );
+  assert.deepEqual(await recovered(), created);
+  assert.deepEqual(await ask(page, "addMember", add, true), added);
+  assert.equal(
+    (await ask(page, "addMember", { ...add, name: "不同" }, true)).error.code,
+    "CONFLICT",
+  );
+  assert.deepEqual(ledgerCounts(), beforeRecovery);
+  check(
+    "all three public recovery methods return committed receipts and never write on misses",
   );
 
   // Query the same compiled utility's private handshake in a second isolated
@@ -318,9 +567,11 @@ try {
               args: [],
             });
           } else if (id === "smoke-close" && result.ok) {
-            clearTimeout(timeout);
+            worker.once("exit", () => {
+              clearTimeout(timeout);
+              resolve(metadata);
+            });
             worker.kill();
-            resolve(metadata);
           } else {
             clearTimeout(timeout);
             worker.kill();
@@ -347,7 +598,7 @@ try {
   await rename(selected, join(area, "moved-project"));
   const restored = await launch(userData);
   const replay = await restored.evaluate(
-    (data) => window.workbench.createProject(data),
+    (data) => window.workbench.createProject(data, { recoveryOnly: true }),
     input,
   );
   assert.deepEqual(replay, {
@@ -365,6 +616,8 @@ try {
   check(
     "application restart preserves ledger and receipt while directory status updates",
   );
+
+  await checkRendererManifest();
 
   await checkBadLedger(join(area, "future"), "schema-newer", async (path) => {
     await copyFile(join(userData, "workbench.sqlite3"), path);

@@ -1,9 +1,18 @@
 /** Exercise the public dispatch boundary against a real temporary SQLite store. */
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rename, rm, symlink, unlink } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  rename,
+  rm,
+  symlink,
+  unlink,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import Database from "better-sqlite3";
 import { WorkbenchStore } from "../../src/coordinator/store.js";
 import { WorkbenchBridge } from "../../src/main/bridge.js";
 import { DirectoryLeases } from "../../src/main/directories.js";
@@ -34,8 +43,17 @@ let now = 0;
 let dialog: () => Promise<string | null>;
 let beforeCreate: () => Promise<void>;
 const call = vi.fn(async (method: string, ...args: unknown[]) => {
-  if (method === "lookupCreateReceipt")
-    return store.lookupReceipt(args[0], args[1]) ?? { ok: true, value: null };
+  if (method === "lookupReceipt") {
+    const payload = args[0] as { requestId: string };
+    return (
+      store.lookupReceipt(payload.requestId, payload) ?? {
+        ok: true,
+        value: null,
+      }
+    );
+  }
+  if (method === "registerConnection") return store.registerConnection(args[0]);
+  if (method === "addMember") return store.addMember(args[0]);
   if (method === "createProject") {
     await beforeCreate();
     return store.createProject(
@@ -245,4 +263,169 @@ it("retains the current lease when the native chooser is canceled", async () => 
   await expect(
     bridge.invoke("createProject", event(), input),
   ).resolves.toMatchObject({ ok: true });
+});
+
+// Effective-mode assertions require an ordinary POSIX user.
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "checks read and search permission on choice, submission and both snapshot paths",
+  async () => {
+    const input = await request();
+    await chmod(target, 0o000);
+    try {
+      await expect(
+        bridge.invoke("chooseDirectory", event(second)),
+      ).resolves.toMatchObject(failure("DIRECTORY_UNAVAILABLE"));
+      await expect(
+        bridge.invoke("createProject", event(), input),
+      ).resolves.toMatchObject(failure("DIRECTORY_UNAVAILABLE"));
+      expect(
+        call.mock.calls.some(([method]) => method === "createProject"),
+      ).toBe(false);
+    } finally {
+      await chmod(target, 0o700);
+    }
+    const created = value(await bridge.invoke("createProject", event(), input));
+    expect(created.directoryStatus).toBe("available");
+    const get = () =>
+      bridge.invoke("getProject", event(), { projectId: created.project.id });
+    const replay = () => bridge.invoke("createProject", event(second), input);
+    await chmod(target, 0o000);
+    try {
+      await expect(get()).resolves.toMatchObject({
+        ok: true,
+        value: { directoryStatus: "unavailable" },
+      });
+      await expect(replay()).resolves.toMatchObject({
+        ok: true,
+        value: { directoryStatus: "unavailable" },
+      });
+    } finally {
+      await chmod(target, 0o700);
+    }
+    await expect(get()).resolves.toMatchObject({
+      ok: true,
+      value: { directoryStatus: "available" },
+    });
+    await expect(replay()).resolves.toMatchObject({
+      ok: true,
+      value: { directoryStatus: "available" },
+    });
+  },
+);
+
+function ledgerCounts(): number[] {
+  const db = new Database(join(area, "records.sqlite"), { readonly: true });
+  try {
+    return [
+      "connections",
+      "projects",
+      "project_members",
+      "events",
+      "command_receipts",
+    ].map(
+      (table) =>
+        db
+          .prepare<[], { count: number }>(
+            `SELECT COUNT(*) AS count FROM ${table}`,
+          )
+          .get()!.count,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+it("recovers existing receipts across documents without writing or consuming a live project token", async () => {
+  const options = { recoveryOnly: true };
+  const missing = {
+    ok: false,
+    error: { code: "NOT_FOUND", reason: "receipt-not-found" },
+  };
+  const register = {
+    requestId: randomUUID(),
+    name: "真实连接",
+    provider: "codex",
+  };
+  const project = await request();
+  let counts = ledgerCounts();
+  await expect(
+    bridge.invoke("registerConnection", event(), register, options),
+  ).resolves.toMatchObject(missing);
+  await expect(
+    bridge.invoke("createProject", event(), project, options),
+  ).resolves.toMatchObject(missing);
+  expect(ledgerCounts()).toEqual(counts);
+  expect(call.mock.calls.every(([method]) => method === "lookupReceipt")).toBe(
+    true,
+  );
+  const connection = value(
+    await bridge.invoke("registerConnection", event(), register),
+  );
+  const created = value(await bridge.invoke("createProject", event(), project));
+  const add = {
+    requestId: randomUUID(),
+    projectId: created.project.id,
+    connectionId: connection.id,
+    name: "验证者",
+    role: "tester",
+  };
+  counts = ledgerCounts();
+  await expect(
+    bridge.invoke("addMember", event(), add, options),
+  ).resolves.toMatchObject(missing);
+  expect(ledgerCounts()).toEqual(counts);
+  const member = value(await bridge.invoke("addMember", event(), add));
+  const beforeRecovery = ledgerCounts();
+  await expect(
+    bridge.invoke("registerConnection", event(second), register, options),
+  ).resolves.toEqual({ ok: true, value: connection });
+  await expect(
+    bridge.invoke("createProject", event(second), project, options),
+  ).resolves.toEqual({ ok: true, value: created });
+  await expect(
+    bridge.invoke("addMember", event(second), add, options),
+  ).resolves.toEqual({ ok: true, value: member });
+  await expect(
+    bridge.invoke(
+      "addMember",
+      event(second),
+      { ...add, name: "换名称" },
+      options,
+    ),
+  ).resolves.toMatchObject(failure("CONFLICT"));
+  expect(ledgerCounts()).toEqual(beforeRecovery);
+});
+
+it("rejects malformed explicit recovery options and additional arguments before calling SQLite", async () => {
+  const input = { requestId: randomUUID(), name: "连接", provider: "codex" };
+  for (const options of [
+    {},
+    { recoveryOnly: false },
+    { recoveryOnly: true, path: "/synthetic" },
+    undefined,
+    null,
+    true,
+  ]) {
+    await expect(
+      bridge.invoke("registerConnection", event(), input, options),
+    ).resolves.toMatchObject(failure("VALIDATION_ERROR"));
+  }
+  await expect(
+    bridge.invoke(
+      "registerConnection",
+      event(),
+      input,
+      { recoveryOnly: true },
+      "extra",
+    ),
+  ).resolves.toMatchObject(failure("VALIDATION_ERROR"));
+  await expect(
+    bridge.invoke(
+      "getProject",
+      event(),
+      { projectId: randomUUID() },
+      { recoveryOnly: true },
+    ),
+  ).resolves.toMatchObject(failure("VALIDATION_ERROR"));
+  expect(call).not.toHaveBeenCalled();
 });

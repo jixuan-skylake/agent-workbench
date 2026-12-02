@@ -10,6 +10,7 @@ import type {
   GetProject,
   ListEvents,
   Provider,
+  RecoveryOptions,
   RegisterConnection,
   Result,
   Role,
@@ -278,6 +279,19 @@ export const validateCreateProject = (input: unknown) =>
   validate(input, (value) => parseCreate(object(value, createFields)));
 export const validateAddMember = (input: unknown) =>
   validate(input, (value) => parseAdd(object(value, addFields)));
+
+/** The separate recovery option is strict and never enters the public digest. */
+export function validateRecoveryOptions(
+  input: unknown,
+): Result<RecoveryOptions> {
+  return validate(input, (value) => {
+    const fields = object(value, ["recoveryOnly"]);
+    if (fields.recoveryOnly !== true) {
+      throw new InvalidInput("回执查询选项必须为 true。", "recoveryOnly");
+    }
+    return { recoveryOnly: true };
+  });
+}
 
 export function validateGetProject(input: unknown): Result<GetProject> {
   return validate(input, (value) => ({
