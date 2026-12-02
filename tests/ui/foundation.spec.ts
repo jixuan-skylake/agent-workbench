@@ -4,8 +4,15 @@
  * dialog supplies a synthetic answer in this fixture.
  */
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -16,13 +23,19 @@ import {
   type ElectronApplication,
   type Page,
 } from "playwright";
+import { runReviewChecks } from "./foundation-review.ts";
 
 const electronPath: string = createRequire(import.meta.url)("electron");
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const area = await mkdtemp(join(tmpdir(), "workbench-foundation-ui-"));
 const profile = join(area, "profile");
 const folder = join(area, "synthetic-project");
-const evidence = resolve(root, ".local/task-3-evidence");
+const evidenceRoot = resolve(root, ".local/task-3-evidence");
+await mkdir(evidenceRoot, { recursive: true });
+// Each invocation owns only its new directory. Prior review receipts and
+// screenshots stay verifiable during independent reruns, including overlaps.
+const evidence = await mkdtemp(join(evidenceRoot, "run-"));
+console.log(`UI evidence: ${evidence}`);
 let application: ElectronApplication | undefined;
 
 async function launch(directory = profile): Promise<Page> {
@@ -55,7 +68,7 @@ async function register(
   provider: string,
 ): Promise<void> {
   await page.getByRole("button", { name: "登记连接", exact: true }).click();
-  await page.getByLabel("连接名称", { exact: true }).fill(name);
+  await page.getByLabel("自定义连接名称（可选）", { exact: true }).fill(name);
   await page
     .getByLabel("渠道", { exact: true })
     .selectOption({ label: provider });
@@ -164,9 +177,38 @@ async function recordLayout(page: Page, stage: string) {
   return observed;
 }
 
-try {
+const reviewScenarios = [
+  "onboarding",
+  "identity",
+  "receipt-query",
+  "project-read",
+] as const;
+const focusReview = reviewScenarios.find(
+  (scenario) => scenario === process.argv[2],
+);
+const reviewProfile = join(area, "review-profile");
+async function review() {
+  const folders: [string, string] = [
+    join(area, "review-a"),
+    join(area, "review-b"),
+  ];
+  for (const path of folders) await mkdir(path);
+  const page = await launch(reviewProfile);
+  try {
+    await runReviewChecks({
+      page,
+      app: application!,
+      profile: reviewProfile,
+      folders,
+      journal: browserJournal,
+      scenario: focusReview,
+    });
+  } finally {
+    await close();
+  }
+}
+async function foundation() {
   await mkdir(folder);
-  await mkdir(evidence, { recursive: true });
   const page = await launch();
   await page.getByRole("heading", { name: "所有项目", exact: true }).waitFor();
   await page.getByText("还没有项目", { exact: true }).waitFor();
@@ -174,8 +216,8 @@ try {
   await page.getByRole("button", { name: "连接", exact: true }).click();
   await page.getByText("还没有连接", { exact: true }).waitFor();
   const journal = await browserJournal(page);
-  await register(page, "合成渠道甲", "Codex");
-  await register(page, "合成渠道乙", "Claude Code");
+  await register(page, "Codex", "Codex");
+  await register(page, "Claude Code", "Claude Code");
   assert.equal(
     journal.additions.length,
     2,
@@ -201,46 +243,44 @@ try {
   await page.getByLabel("项目名称", { exact: true }).fill("合成项目");
   await page.getByRole("button", { name: "选择文件夹", exact: true }).click();
   await page.getByText(folder, { exact: true }).waitFor();
-  await page
-    .getByRole("checkbox", { name: "加入 合成渠道甲", exact: true })
-    .check();
-  await page.getByLabel("合成渠道甲 显示名", { exact: true }).fill("甲协调");
+  await page.getByRole("checkbox", { name: "加入 Codex", exact: true }).check();
+  await page.getByLabel("Codex 显示名", { exact: true }).fill("Codex");
   await page.getByRole("button", { name: "创建项目", exact: true }).click();
-  await page.getByText("请指定一位主协调者。", { exact: true }).waitFor();
+  await page.getByText("请选择一位主 Agent。", { exact: true }).waitFor();
   assert.equal(
     await page.getByLabel("项目名称", { exact: true }).inputValue(),
     "合成项目",
   );
   await page.getByText(folder, { exact: true }).waitFor();
   await page
-    .getByRole("checkbox", { name: "加入 合成渠道乙", exact: true })
+    .getByRole("checkbox", { name: "加入 Claude Code", exact: true })
     .check();
   await page
-    .getByRole("radio", { name: "合成渠道乙 设为主协调者", exact: true })
+    .getByRole("radio", { name: "Claude Code 设为主 Agent", exact: true })
     .check();
   await page
-    .getByRole("radio", { name: "合成渠道甲 设为主协调者", exact: true })
+    .getByRole("radio", { name: "Codex 设为主 Agent", exact: true })
     .check();
   assert.equal(
     await page
-      .getByRole("radio", { name: "合成渠道乙 设为主协调者", exact: true })
+      .getByRole("radio", { name: "Claude Code 设为主 Agent", exact: true })
       .isChecked(),
     false,
   );
   await page
-    .getByRole("checkbox", { name: "加入 合成渠道乙", exact: true })
+    .getByRole("checkbox", { name: "加入 Claude Code", exact: true })
     .uncheck();
   await page.screenshot({ path: join(evidence, "ui-create.png") });
   await page.getByRole("button", { name: "创建项目", exact: true }).click();
   await page.getByRole("heading", { name: "合成项目", exact: true }).waitFor();
-  const target = page.getByLabel("发送给 甲协调 · 主协调者", { exact: true });
+  const target = page.getByLabel("发送给 Codex", { exact: true });
   assert.equal(await target.isDisabled(), true);
   assert.equal(
     await page.getByRole("button", { name: "发送", exact: true }).isDisabled(),
     true,
   );
   await page
-    .getByText("主协调者的连接尚未验证，暂时无法发送消息。", { exact: true })
+    .getByText("主 Agent 的连接尚未验证，暂时无法发送消息。", { exact: true })
     .waitFor();
   await page.screenshot({ path: join(evidence, "ui-project.png") });
   const wide = await recordLayout(page, "wide");
@@ -296,28 +336,28 @@ try {
     await add.click();
     await sheet
       .getByLabel("选择连接", { exact: true })
-      .selectOption({ label: "合成渠道乙" });
+      .selectOption({ label: "Claude Code" });
     await sheet.getByLabel("成员显示名", { exact: true }).fill(name);
     await sheet
       .getByLabel("成员职责", { exact: true })
       .selectOption({ label: role });
-    if (name === "乙审查")
+    if (name === "Claude Code")
       await page.screenshot({ path: join(evidence, "ui-member-sheet.png") });
     await sheet.getByRole("button", { name: "加入项目", exact: true }).click();
   }
 
-  await addMember("乙审查", "独立审查");
+  await addMember("Claude Code", "审查");
   await page.getByText("已加入项目 · 尚未派工", { exact: true }).waitFor();
   await page.screenshot({ path: join(evidence, "ui-member-added.png") });
   await page.getByRole("button", { name: "完成", exact: true }).click();
-  await page.getByRole("button", { name: /乙审查/ }).click();
+  await page.getByRole("button", { name: /Claude Code/ }).click();
   assert.equal(await target.isDisabled(), true);
-  await addMember("非常用名字", "独立测试");
+  await addMember("非常用名字", "测试");
   await page
     .getByText("已是项目成员，本次未修改姓名或职责", { exact: true })
     .waitFor();
   await page.getByRole("button", { name: "完成", exact: true }).click();
-  await page.getByRole("button", { name: /乙审查/ }).waitFor();
+  await page.getByRole("button", { name: /Claude Code/ }).waitFor();
   assert.equal(await page.getByText("非常用名字", { exact: true }).count(), 0);
   assert.equal(await target.isDisabled(), true);
 
@@ -332,7 +372,7 @@ try {
   await journal.close();
   await page.reload();
   await page.getByRole("heading", { name: "合成项目", exact: true }).waitFor();
-  await page.getByRole("button", { name: /乙审查/ }).waitFor();
+  await page.getByRole("button", { name: /Claude Code/ }).waitFor();
   assert.deepEqual(counts(), unchanged);
 
   const beforeRestart = await browserJournal(page);
@@ -342,11 +382,9 @@ try {
   const restarted = await launch();
   await restarted.getByText("已加入项目 · 尚未派工", { exact: true }).waitFor();
   await restarted.getByRole("button", { name: "完成", exact: true }).click();
-  await restarted.getByRole("button", { name: /乙审查/ }).waitFor();
+  await restarted.getByRole("button", { name: /Claude Code/ }).waitFor();
   assert.equal(
-    await restarted
-      .getByLabel("发送给 甲协调 · 主协调者", { exact: true })
-      .isDisabled(),
+    await restarted.getByLabel("发送给 Codex", { exact: true }).isDisabled(),
     true,
   );
   assert.deepEqual(counts(), unchanged);
@@ -370,7 +408,7 @@ try {
     .getByRole("complementary", { name: "项目成员" })
     .waitFor({ state: "hidden" });
   await memberToggle.click();
-  await restarted.getByRole("button", { name: /乙审查/ }).waitFor();
+  await restarted.getByRole("button", { name: /Claude Code/ }).waitFor();
   const narrow = await recordLayout(restarted, "narrow");
   await memberToggle.click();
   await recordLayout(restarted, "narrow-collapsed");
@@ -531,7 +569,7 @@ try {
   await missWindow
     .getByRole("button", { name: "登记连接", exact: true })
     .click();
-  const name = missWindow.getByLabel("连接名称", { exact: true });
+  const name = missWindow.getByLabel("自定义连接名称（可选）", { exact: true });
   const save = missWindow.getByRole("button", {
     name: "保存连接",
     exact: true,
@@ -569,7 +607,7 @@ try {
   }
   await name.fill("编辑后");
   await save.click();
-  await missWindow.getByText("编辑后", { exact: true }).waitFor();
+  await missWindow.getByText("编辑后 · Codex", { exact: true }).waitFor();
   const ids = retryJournal.additions.map(
     (entry) => JSON.parse(entry).command.payload.requestId,
   );
@@ -594,10 +632,10 @@ try {
     .click();
   await missWindow.getByLabel("项目名称", { exact: true }).fill("重复目录测试");
   await missWindow
-    .getByRole("checkbox", { name: "加入 合成渠道甲", exact: true })
+    .getByRole("checkbox", { name: "加入 Codex", exact: true })
     .check();
   await missWindow
-    .getByRole("radio", { name: "合成渠道甲 设为主协调者", exact: true })
+    .getByRole("radio", { name: "Codex 设为主 Agent", exact: true })
     .check();
   await missWindow
     .getByRole("button", { name: "选择文件夹", exact: true })
@@ -639,7 +677,43 @@ try {
   console.log(
     "PASS duplicate directory keeps draft and choosing again creates a new request and folder token",
   );
+}
+
+/** Seal the files generated by this invocation; failed runs keep partial evidence. */
+async function sealEvidence(passed: boolean) {
+  await writeFile(
+    join(evidence, "run.json"),
+    JSON.stringify(
+      { scenario: focusReview ?? "all", status: passed ? "passed" : "failed" },
+      null,
+      2,
+    ) + "\n",
+  );
+  const files = (await readdir(evidence)).sort();
+  const checksums = await Promise.all(
+    files.map(async (file) => {
+      const data = await readFile(join(evidence, file));
+      return `${createHash("sha256").update(data).digest("hex")}  ${file}`;
+    }),
+  );
+  await writeFile(
+    join(evidence, "SHA256SUMS.txt"),
+    checksums.join("\n") + "\n",
+  );
+}
+
+let passed = false;
+try {
+  if (process.argv[2] && !focusReview)
+    throw new Error(`Unknown UI scenario: ${process.argv[2]}`);
+  if (!focusReview) {
+    await foundation();
+    await close();
+  }
+  await review();
+  passed = true;
 } finally {
   await close();
   await rm(area, { recursive: true, force: true });
+  await sealEvidence(passed);
 }

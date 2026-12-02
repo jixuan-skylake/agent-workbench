@@ -15,7 +15,7 @@ import { useFormCommand, type Command, type Receipt } from "../commands.js";
 import {
   connectionStatus,
   fieldError,
-  providerLabels,
+  identityLabel,
   roleLabels,
 } from "../labels.js";
 
@@ -24,7 +24,6 @@ interface Props {
   locked: boolean;
   onSubmit: (command: Command) => Promise<Result<Receipt>>;
   onCancel: () => void;
-  onConnections: () => void;
 }
 
 type InitialMember = { connectionId: string; name: string; role: MemberRole };
@@ -34,7 +33,6 @@ export function ProjectForm({
   locked,
   onSubmit,
   onCancel,
-  onConnections,
 }: Props) {
   const [name, setName] = useState("");
   const [directory, setDirectory] = useState<DirectoryChoice | null>(null);
@@ -114,6 +112,14 @@ export function ProjectForm({
           });
           return;
         }
+        if (members.length && !coordinator) {
+          form.report({
+            code: "VALIDATION_ERROR",
+            field: "members",
+            message: "请选择一位主 Agent。",
+          });
+          return;
+        }
         void form.send((requestId) => ({
           op: "createProject",
           payload: {
@@ -177,79 +183,60 @@ export function ProjectForm({
         >
           <legend>项目成员</legend>
           <p className="hint">
-            选择参与成员，并指定唯一一位主协调者。显示名可填写 1–40 个字符。
+            选择参与成员后，再指定一位主 Agent。显示名可填写 1–40 个字符。
           </p>
-          {connections.length === 0 ? (
-            <div className="inline-empty">
-              <p>先登记连接，再创建项目。</p>
-              <button type="button" onClick={onConnections}>
-                前往连接
-              </button>
-            </div>
-          ) : (
-            connections.map((connection) => {
-              const index = members.findIndex(
-                (member) => member.connectionId === connection.id,
-              );
-              const member = members[index];
-              return (
-                <div className="member-choice" key={connection.id}>
-                  <label className="choice-heading">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(member)}
-                      aria-label={`加入 ${connection.name}`}
-                      disabled={!member && members.length >= MAX_MEMBERS}
-                      onChange={(event) =>
-                        pickMember(connection, event.target.checked)
-                      }
-                    />
-                    <span>
-                      <strong>{connection.name}</strong>
-                      <small>
-                        {providerLabels[connection.provider]} ·{" "}
-                        {connectionStatus}
-                      </small>
-                    </span>
-                  </label>
-                  {member && (
-                    <div className="choice-fields">
-                      <div className="field">
-                        <label htmlFor={`name-${connection.id}`}>显示名</label>
-                        <input
-                          id={`name-${connection.id}`}
-                          aria-label={`${connection.name} 显示名`}
-                          value={member.name}
-                          {...fieldError(form.error, `members.${index}.name`)}
-                          onChange={(event) =>
-                            editMember(connection.id, {
-                              name: event.target.value,
-                            })
-                          }
-                        />
-                      </div>
+          {connections.map((connection) => {
+            const index = members.findIndex(
+              (member) => member.connectionId === connection.id,
+            );
+            const member = members[index];
+            const label = identityLabel(connection, connections);
+            return (
+              <div className="member-choice" key={connection.id}>
+                <label className="choice-heading">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(member)}
+                    aria-label={`加入 ${label}`}
+                    disabled={!member && members.length >= MAX_MEMBERS}
+                    onChange={(event) =>
+                      pickMember(connection, event.target.checked)
+                    }
+                  />
+                  <span>
+                    <strong>{label}</strong>
+                    <small>{connectionStatus}</small>
+                  </span>
+                </label>
+                {member && (
+                  <div className="choice-fields">
+                    <div className="field">
+                      <label htmlFor={`name-${connection.id}`}>显示名</label>
+                      <input
+                        id={`name-${connection.id}`}
+                        aria-label={`${label} 显示名`}
+                        value={member.name}
+                        {...fieldError(form.error, `members.${index}.name`)}
+                        onChange={(event) =>
+                          editMember(connection.id, {
+                            name: event.target.value,
+                          })
+                        }
+                      />
+                    </div>
+                    {coordinator !== connection.id && (
                       <div className="field">
                         <label htmlFor={`role-${connection.id}`}>职责</label>
                         <select
                           id={`role-${connection.id}`}
-                          aria-label={`${connection.name} 职责`}
-                          value={
-                            coordinator === connection.id
-                              ? "coordinator"
-                              : member.role
-                          }
-                          disabled={coordinator === connection.id}
+                          aria-label={`${label} 职责`}
+                          value={member.role}
                           onChange={(event) =>
                             editMember(connection.id, {
                               role: event.target.value as MemberRole,
                             })
                           }
                         >
-                          {coordinator === connection.id && (
-                            <option value="coordinator">
-                              {roleLabels.coordinator}
-                            </option>
-                          )}
                           {(["implementer", "reviewer", "tester"] as const).map(
                             (role) => (
                               <option key={role} value={role}>
@@ -259,25 +246,25 @@ export function ProjectForm({
                           )}
                         </select>
                       </div>
-                      <label className="radio-label">
-                        <input
-                          type="radio"
-                          name="coordinator"
-                          checked={coordinator === connection.id}
-                          aria-label={`${connection.name} 设为主协调者`}
-                          onChange={() => {
-                            form.edit();
-                            setCoordinator(connection.id);
-                          }}
-                        />
-                        设为主协调者
-                      </label>
-                    </div>
-                  )}
-                </div>
-              );
-            })
-          )}
+                    )}
+                    <label className="radio-label">
+                      <input
+                        type="radio"
+                        name="coordinator"
+                        checked={coordinator === connection.id}
+                        aria-label={`${label} 设为主 Agent`}
+                        onChange={() => {
+                          form.edit();
+                          setCoordinator(connection.id);
+                        }}
+                      />
+                      设为主 Agent
+                    </label>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </fieldset>
         {form.error && (
           <p role="alert" className="form-error" id="form-error">
@@ -286,10 +273,8 @@ export function ProjectForm({
         )}
       </fieldset>
       <aside className="form-aside">
-        <h2>从主协调者开始</h2>
-        <p>
-          普通消息以项目的主协调者为目标。创建项目只保存成员、职责和文件夹。
-        </p>
+        <h2>从主 Agent 开始</h2>
+        <p>普通消息默认发给主 Agent，其他成员可承担开发、测试或审查。</p>
         <p>
           项目创建后仍可添加成员。连接尚未验证时，可以设置成员，暂时无法发送消息或派工。
         </p>

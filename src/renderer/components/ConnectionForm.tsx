@@ -11,8 +11,9 @@ interface Props {
 }
 
 export function ConnectionForm({ locked, onSubmit, onCancel }: Props) {
-  const [name, setName] = useState("");
+  const [customName, setCustomName] = useState<string | null>(null);
   const [provider, setProvider] = useState<Provider>("codex");
+  const suggestedName = providerLabels[provider];
   const form = useFormCommand(onSubmit);
 
   return (
@@ -23,25 +24,33 @@ export function ConnectionForm({ locked, onSubmit, onCancel }: Props) {
         if (locked) return;
         void form.send((requestId) => ({
           op: "registerConnection",
-          payload: { requestId, name, provider },
+          payload: {
+            requestId,
+            name: customName?.trim() ? customName : suggestedName,
+            provider,
+          },
         }));
       }}
     >
       <fieldset disabled={locked}>
         <legend>登记连接</legend>
         <div className="field">
-          <label htmlFor="connection-name">连接名称</label>
+          <label htmlFor="connection-name">自定义连接名称（可选）</label>
           <input
             id="connection-name"
             autoFocus
-            value={name}
+            value={customName ?? suggestedName}
             {...fieldError(form.error, "name")}
             onChange={(event) => {
               form.edit();
-              setName(event.target.value);
+              setCustomName(
+                event.target.value === suggestedName
+                  ? null
+                  : event.target.value,
+              );
             }}
           />
-          <p className="hint">输入 1–40 个字符，方便在项目中选择。</p>
+          <p className="hint">默认使用渠道名称。可填写 1–40 个字符作为称呼。</p>
         </div>
         <div className="field">
           <label htmlFor="provider">渠道</label>

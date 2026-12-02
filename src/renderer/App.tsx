@@ -15,7 +15,7 @@ import { useCommands, type Command, type Receipt } from "./commands.js";
 import { ConnectionForm } from "./components/ConnectionForm.js";
 import { MemberSheet } from "./components/MemberSheet.js";
 import { ProjectForm } from "./components/ProjectForm.js";
-import { connectionStatus, providerLabels, roleLabels } from "./labels.js";
+import { connectionStatus, identityLabel, roleLabels } from "./labels.js";
 
 type Screen = "projects" | "connections" | "create" | "project";
 
@@ -32,11 +32,12 @@ export function App() {
   const [openId, setOpenId] = useState<string | null>(null);
   const [projectError, setProjectError] = useState("");
   const [registering, setRegistering] = useState(false);
+  const [startingProject, setStartingProject] = useState(false);
   const [sheet, setSheet] = useState(false);
   const [outcome, setOutcome] = useState<AddMemberOutcome | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [detailId, setDetailId] = useState("");
-  const [connectionNotice, setConnectionNotice] = useState("");
+  const [registered, setRegistered] = useState<Connection | null>(null);
   const navigation = useRef(0);
   const commands = useCommands();
   const locked = commands.pending || commands.view.state !== "empty";
@@ -49,22 +50,40 @@ export function App() {
     setSnapshot(null);
     setProjectError("");
     setRegistering(false);
-    setConnectionNotice("");
+    setStartingProject(false);
+    setRegistered(null);
     setSheet(false);
     setOutcome(null);
     setInspectorOpen(false);
     setDetailId("");
   }
 
-  async function openProject(id: string) {
+  function beginProject() {
+    if (lists?.connections.length) {
+      go("create");
+      return;
+    }
+    // Route before any input or directory authorization is requested, then
+    // resume the intended creation after the first connection is recorded.
+    go("connections");
+    setStartingProject(true);
+    setRegistering(true);
+  }
+
+  async function openProject(id: string): Promise<number | undefined> {
     go("project");
     setOpenId(id);
     const selection = navigation.current;
     try {
       const result = await window.workbench.getProject({ projectId: id });
       if (navigation.current !== selection) return;
-      if (result.ok) setSnapshot(result.value);
-      else setProjectError(result.error.message);
+      if (result.ok && result.value.project.id === id) {
+        setSnapshot(result.value);
+        return selection;
+      }
+      setProjectError(
+        result.ok ? "无法确认所选项目，请重试。" : result.error.message,
+      );
     } catch {
       if (navigation.current === selection)
         setProjectError("无法读取项目，请重试。");
@@ -81,8 +100,12 @@ export function App() {
             ? { ...current, connections: [...current.connections, connection] }
             : current,
         );
-        go("connections");
-        setConnectionNotice(`已登记连接：${connection.name}`);
+        if (startingProject && !recovered) {
+          go("create");
+        } else {
+          go("connections");
+          setRegistered(connection);
+        }
         break;
       }
       case "createProject": {
@@ -106,8 +129,12 @@ export function App() {
       }
       case "addMember": {
         const value = receipt.value;
-        if (recovered && snapshot?.project.id !== value.member.projectId)
-          await openProject(value.member.projectId);
+        if (recovered) {
+          const selection = await openProject(value.member.projectId);
+          // A successful receipt belongs to this project even if a newer
+          // navigation superseded its snapshot; never show it on that screen.
+          if (selection !== navigation.current) return;
+        }
         setSnapshot((current) =>
           current &&
           current.project.id === value.member.projectId &&
@@ -129,8 +156,12 @@ export function App() {
   }
 
   async function recover() {
+    const selection = navigation.current;
     const result = await commands.recover();
-    if (result?.ok) await applyReceipt(result.value, true);
+    // Receipt lookup may settle after the user navigates. The read-only
+    // operation can confirm the journal while respecting their newer view.
+    if (result?.ok && selection === navigation.current)
+      await applyReceipt(result.value, true);
   }
 
   async function start() {
@@ -178,7 +209,8 @@ export function App() {
   const coordinatorConnection = lists?.connections.find(
     (connection) => connection.id === coordinator?.connectionId,
   );
-  const target = `发送给 ${coordinator?.name ?? ""} · 主协调者`;
+  const connections = lists?.connections ?? [];
+  const target = `发送给 ${identityLabel(coordinatorConnection, connections, coordinator?.name)}`;
   const startupStatus = startupError || (lists ? "" : "正在打开本地记录…");
   const pendingView = commands.view;
 
@@ -266,7 +298,7 @@ export function App() {
             type="button"
             aria-current={screen === "create" ? "page" : undefined}
             disabled={!lists || locked}
-            onClick={() => go("create")}
+            onClick={beginProject}
           >
             <span aria-hidden="true">＋</span>新建项目
           </button>
@@ -343,13 +375,13 @@ export function App() {
                   <span className="folder-mark" />
                 </span>
                 <h2>还没有项目</h2>
-                <p>选择一个本地文件夹，添加项目成员并指定主协调者。</p>
+                <p>选择一个本地文件夹，添加成员并指定主 Agent。</p>
                 <div className="actions">
                   <button
                     type="button"
                     className="primary"
                     disabled={locked}
-                    onClick={() => go("create")}
+                    onClick={beginProject}
                   >
                     创建第一个项目
                   </button>
@@ -391,7 +423,9 @@ export function App() {
           <section className="content-page">
             <h1>你的连接</h1>
             <p className="page-description">
-              登记接入渠道，在项目里选择参与成员。
+              {startingProject
+                ? "创建项目需要先登记一个连接。"
+                : "登记接入渠道，在项目里选择参与成员。"}
             </p>
             <div className="connections-layout">
               <div>
@@ -401,23 +435,26 @@ export function App() {
                     type="button"
                     disabled={locked}
                     onClick={() => {
-                      setConnectionNotice("");
+                      setRegistered(null);
                       setRegistering(true);
                     }}
                   >
                     登记连接
                   </button>
                 )}
-                {connectionNotice && (
+                {registered && (
                   <p className="receipt-notice" role="status">
-                    {connectionNotice}
+                    已登记连接：{identityLabel(registered, connections)}
                   </p>
                 )}
                 {registering && (
                   <ConnectionForm
                     locked={locked}
                     onSubmit={submit}
-                    onCancel={() => setRegistering(false)}
+                    onCancel={() => {
+                      if (startingProject) go("projects");
+                      else setRegistering(false);
+                    }}
                   />
                 )}
                 {lists.connections.length === 0 ? (
@@ -430,8 +467,9 @@ export function App() {
                     {lists.connections.map((connection) => (
                       <li className="connection-row" key={connection.id}>
                         <span>
-                          <strong>{connection.name}</strong>
-                          <small>{providerLabels[connection.provider]}</small>
+                          <strong>
+                            {identityLabel(connection, connections)}
+                          </strong>
                         </span>
                         <span className="status-chip">{connectionStatus}</span>
                       </li>
@@ -451,14 +489,13 @@ export function App() {
           <section className="content-page">
             <h1>新建项目</h1>
             <p className="page-description">
-              先选择文件夹和成员，再指定主协调者。
+              先选择文件夹和成员，再指定主 Agent。
             </p>
             <ProjectForm
               connections={lists.connections}
               locked={locked}
               onSubmit={submit}
               onCancel={() => go("projects")}
-              onConnections={() => go("connections")}
             />
           </section>
         )}
@@ -491,7 +528,6 @@ export function App() {
                   <span className="conversation-mark" />
                 </span>
                 <h2>还没有会话消息</h2>
-                <p>{coordinator.name} 是该项目的主协调者。</p>
               </div>
               <div className="composer">
                 <label htmlFor="message">{target}</label>
@@ -505,8 +541,8 @@ export function App() {
                 <div>
                   <p id="compose-reason">
                     {coordinatorConnection?.status === "unverified"
-                      ? "主协调者的连接尚未验证，暂时无法发送消息。"
-                      : "无法读取主协调者的连接，暂时无法发送消息。"}
+                      ? "主 Agent 的连接尚未验证，暂时无法发送消息。"
+                      : "无法读取主 Agent 的连接，暂时无法发送消息。"}
                   </p>
                   <button type="button" disabled>
                     发送
@@ -522,50 +558,68 @@ export function App() {
               <h2>当前协作</h2>
               <p className="section-label">项目成员</p>
               <ul>
-                {snapshot.members.map((member) => (
-                  <li key={member.id}>
-                    <button
-                      className="member-row"
-                      type="button"
-                      aria-pressed={member.id === detailId}
-                      onClick={() =>
-                        setDetailId(member.id === detailId ? "" : member.id)
-                      }
-                    >
-                      <span className="avatar" aria-hidden="true">
-                        {[...member.name][0]}
-                      </span>
-                      <span>
-                        <strong>{member.name}</strong>
-                        <small>{roleLabels[member.role]}</small>
-                      </span>
-                    </button>
-                  </li>
-                ))}
+                {snapshot.members.map((member) => {
+                  const label = identityLabel(
+                    connections.find((item) => item.id === member.connectionId),
+                    connections,
+                    member.name,
+                  );
+                  return (
+                    <li key={member.id}>
+                      <button
+                        className="member-row"
+                        type="button"
+                        aria-pressed={member.id === detailId}
+                        aria-label={`${label} · ${roleLabels[member.role]}`}
+                        onClick={() =>
+                          setDetailId(member.id === detailId ? "" : member.id)
+                        }
+                      >
+                        <span className="avatar" aria-hidden="true">
+                          {[...member.name][0]}
+                        </span>
+                        <span>
+                          <strong>{label}</strong>
+                          <small>{roleLabels[member.role]}</small>
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
               {details && (
                 <section className="member-details" aria-label="成员详情">
-                  <h3>{details.name}</h3>
+                  <h3>
+                    {identityLabel(
+                      connections.find(
+                        (item) => item.id === details.connectionId,
+                      ),
+                      connections,
+                      details.name,
+                    )}
+                  </h3>
                   <p>{roleLabels[details.role]}</p>
                   <p>{connectionStatus}</p>
                 </section>
               )}
             </aside>
-            {sheet && (
-              <MemberSheet
-                project={snapshot.project}
-                connections={lists.connections}
-                locked={locked}
-                pending={commands.pending}
-                outcome={outcome}
-                onSubmit={submit}
-                recoveryNotice={recoveryNotice}
-                onDismiss={() => {
-                  setSheet(false);
-                  setOutcome(null);
-                }}
-              />
-            )}
+            {sheet &&
+              (!outcome ||
+                outcome.member.projectId === snapshot.project.id) && (
+                <MemberSheet
+                  project={snapshot.project}
+                  connections={lists.connections}
+                  locked={locked}
+                  pending={commands.pending}
+                  outcome={outcome}
+                  onSubmit={submit}
+                  recoveryNotice={recoveryNotice}
+                  onDismiss={() => {
+                    setSheet(false);
+                    setOutcome(null);
+                  }}
+                />
+              )}
           </div>
         )}
       </main>

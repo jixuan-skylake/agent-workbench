@@ -12,7 +12,12 @@ import type {
   Result,
 } from "../../shared/contracts.js";
 import { useFormCommand, type Command, type Receipt } from "../commands.js";
-import { connectionStatus, fieldError, roleLabels } from "../labels.js";
+import {
+  connectionStatus,
+  fieldError,
+  identityLabel,
+  roleLabels,
+} from "../labels.js";
 
 interface Props {
   project: Project;
@@ -113,7 +118,15 @@ export function MemberSheet({
         <div className="sheet-fill">
           <div className="sheet-content">
             <p className="section-label">{roleLabels[outcome.member.role]}</p>
-            <h3>{outcome.member.name}</h3>
+            <h3>
+              {identityLabel(
+                connections.find(
+                  (item) => item.id === outcome.member.connectionId,
+                ),
+                connections,
+                outcome.member.name,
+              )}
+            </h3>
             <p className="callout" role="status">
               {outcome.disposition === "added"
                 ? "已加入项目 · 尚未派工"
@@ -173,7 +186,7 @@ export function MemberSheet({
                   <option value="">选择已登记的连接</option>
                   {connections.map((item) => (
                     <option key={item.id} value={item.id}>
-                      {item.name}
+                      {identityLabel(item, connections)}
                     </option>
                   ))}
                 </select>
