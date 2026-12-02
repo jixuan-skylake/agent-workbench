@@ -32,7 +32,9 @@ macOS 上关闭最后一个窗口后，应用仍在运行。再次执行 `npm st
 
 ## 产品方向
 
-工作台区分供应商入口的**连接**、参与某个项目的**成员**，以及实际运行任务的**执行会话**。计划先打通一条由工作台新建的真实主 Agent 会话，再逐步增加授权共享、独立验收和安全交接。Codex 官方 App Server 是首条候选。其它入口以及旧会话接管按各自实际能力验证。[主 Agent 协作工作流提案](docs/superpowers/specs/2026-12-02-main-agent-workflow-design.md)
+选择同一项目文件夹后，目标是聚合 Codex、Claude Code、DSH Desktop、Kimi Work 在该目录的已有、新建和子 Agent 会话。优先验证只读发现与展示，再交付主 Agent 新会话发送和后续授权协作；旧会话继续与接手分别验收。F0 尚未实现供应商会话聚合。[同目录会话聚合需求](docs/superpowers/specs/2026-12-02-directory-session-aggregation.md)
+
+连接、项目成员、发现的会话及任务职责分别管理。发现历史会话不会自动添加成员、共享上下文或改变主输入框收件人。Codex 官方 App Server 与 Claude 官方历史接口是先行验证候选；DSH Desktop 和 Kimi Work 的原入口读取能力仍待证明，不以其他客户端抵数。[主 Agent 协作工作流提案](docs/superpowers/specs/2026-12-02-main-agent-workflow-design.md)
 
 ## 项目资料
 
