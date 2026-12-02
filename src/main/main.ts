@@ -166,6 +166,7 @@ async function start(): Promise<void> {
   // Both native activation and a second command-line launch reuse this
   // publication, bridge and utility. During startup, the first call below
   // covers requests arriving before these dependencies are ready.
+  let restoring: { window: BrowserWindow; cancel: () => void } | undefined;
   const openWorkbench = () => {
     if (shuttingDown) return;
     const [window] = BrowserWindow.getAllWindows();
@@ -173,14 +174,38 @@ async function start(): Promise<void> {
       createWindow(bridge, publication.entryURL);
       return;
     }
-    if (window.isMinimized()) window.restore();
-    window.focus();
+    if (restoring?.window === window) return;
+    if (window.isMinimized()) {
+      // On macOS restore starts an AppKit transition. Wait for its completion:
+      // focus ignores invisible windows, while show orders the restored window
+      // to the front and makes it key.
+      const cancel = () => {
+        window.removeListener("restore", presentRestored);
+        window.removeListener("closed", cancel);
+        if (restoring?.window === window) restoring = undefined;
+      };
+      const presentRestored = () => {
+        try {
+          if (!shuttingDown && !testHidden && !window.isDestroyed())
+            window.show();
+        } finally {
+          cancel();
+        }
+      };
+      restoring = { window, cancel };
+      window.once("restore", presentRestored);
+      window.once("closed", cancel);
+      window.restore();
+      return;
+    }
+    if (!testHidden) window.focus();
   };
   app.on("activate", openWorkbench);
   app.on("second-instance", openWorkbench);
   app.once("before-quit", () => {
     // A failed utility shutdown still leaves command admission closed.
     // Retrying Quit may drain that utility, but cannot reopen a workbench.
+    restoring?.cancel();
     app.removeListener("activate", openWorkbench);
     app.removeListener("second-instance", openWorkbench);
   });

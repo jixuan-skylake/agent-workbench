@@ -82,10 +82,16 @@ async function relaunchPrimary({ minimized = false } = {}) {
   await running.evaluate(
     ({ app, BrowserWindow }, { profileArg, minimized }) => {
       const calls = [];
+      const [window] = BrowserWindow.getAllWindows();
+      if (window) {
+        // Observe requests to present an existing window without changing the
+        // real desktop or allowing the fixture to take keyboard focus.
+        window.show = () => calls.push("show");
+        window.focus = () => calls.push("focus");
+      }
       if (minimized) {
-        // Model a minimized window at the OS boundary. Real restore and focus
-        // would put the smoke window on the operator's desktop.
-        const [window] = BrowserWindow.getAllWindows();
+        // AppKit can finish restoring long after the request returns. The
+        // fixture delivers that completion separately without showing a window.
         window.isMinimized = () => true;
         window.restore = () => calls.push("restore");
         window.focus = () => calls.push("focus");
@@ -161,10 +167,35 @@ async function checkReopen(project) {
     ok: true,
     value: [project],
   });
-  assert.deepEqual((await relaunchPrimary()).windows, reopened.windows);
+  const repeated = await relaunchPrimary();
+  assert.deepEqual(repeated.windows, reopened.windows);
   const minimized = await relaunchPrimary({ minimized: true });
   assert.deepEqual(minimized.windows, reopened.windows);
-  assert.deepEqual(minimized.calls, ["restore", "focus"]);
+  assert.deepEqual(
+    minimized.calls,
+    ["restore"],
+    "restoring asynchronously must not try to focus the window too early",
+  );
+  const completion = await running.evaluate(async ({ app, BrowserWindow }) => {
+    const [window] = BrowserWindow.getAllWindows();
+    const before = window.listenerCount("restore");
+    window.isMinimized = () => false;
+    window.emit("restore");
+    const { calls } = await app.smokeRelaunch;
+    return {
+      before,
+      after: window.listenerCount("restore"),
+      visible: window.isVisible(),
+      calls,
+    };
+  });
+  assert.deepEqual(completion, {
+    before: 1,
+    after: 0,
+    visible: false,
+    calls: ["restore"],
+  });
+  assert.deepEqual(repeated.calls, []);
   const retained = await identifyOwnedElectron(running, userData);
   for (const role of ["main", "worker"]) {
     assert.equal(retained[role].pid, original[role].pid);
@@ -181,7 +212,7 @@ async function checkReopen(project) {
     "original coordinator did not exit",
   );
   check(
-    "same-profile command reopens one hidden window in the original main and utility; further starts reuse it and route restore before focus",
+    "same-profile command reopens one hidden window in the original main and utility; existing hidden windows remain hidden across deferred restore",
   );
 }
 
