@@ -1,0 +1,32 @@
+# Local machine/editor files
+.DS_Store
+.idea/
+.vscode/
+
+# Credentials and private runtime state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.agent-workbench/
+.local/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Generated dependencies and build output
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+dist/
+build/
+DerivedData/
