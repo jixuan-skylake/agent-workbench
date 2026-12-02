@@ -134,8 +134,6 @@ describe("SQLite-backed WorkbenchStore", () => {
     const root = directory();
     const badInputs = [
       { ...input, members: [] },
-      { ...input, members: [tester] },
-      { ...input, members: [coordinator, { ...tester, role: "coordinator" }] },
       {
         ...input,
         members: [
@@ -149,6 +147,19 @@ describe("SQLite-backed WorkbenchStore", () => {
       expect(store.createProject(bad, root)).toMatchObject({
         ok: false,
         error: { code: "VALIDATION_ERROR" },
+      });
+    }
+    for (const members of [
+      [tester],
+      [coordinator, { ...tester, role: "coordinator" }],
+    ]) {
+      expect(store.createProject({ ...input, members }, root)).toMatchObject({
+        ok: false,
+        error: {
+          code: "VALIDATION_ERROR",
+          field: "members",
+          message: expect.stringContaining("主 Agent"),
+        },
       });
     }
     const unknown = {
@@ -583,7 +594,11 @@ describe("SQLite-backed WorkbenchStore", () => {
     const snapshot = value(store.createProject(projectInput(), root));
     expect(store.createProject(projectInput(), root)).toMatchObject({
       ok: false,
-      error: { code: "PROJECT_EXISTS" },
+      error: {
+        code: "PROJECT_EXISTS",
+        field: "directoryToken",
+        message: expect.stringMatching(/所有项目.*文件夹.*打开/),
+      },
     });
     rmSync(root.path, { recursive: true });
     const next = directory();
@@ -612,7 +627,11 @@ describe("SQLite-backed WorkbenchStore", () => {
     });
     expect(result).toMatchObject({
       ok: false,
-      error: { code: "PROJECT_EXISTS" },
+      error: {
+        code: "PROJECT_EXISTS",
+        field: "directoryToken",
+        message: expect.stringMatching(/所有项目.*文件夹.*打开/),
+      },
     });
     expect(value(store.listProjects())).toHaveLength(1);
   });

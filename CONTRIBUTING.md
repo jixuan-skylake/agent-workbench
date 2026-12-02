@@ -33,6 +33,8 @@ git diff --cached --check
 
 在自己的工具目录安装 `.node-version` 指定的 Node.js 24.23.0，将其 `bin` 放在当前 shell 的 `PATH` 前面，并用 `node --version` 核对。macOS 需要 Xcode Command Line Tools；Ubuntu 需要 C/C++ 编译器与 make。两者均需可用的 Python 3 供 node-gyp 使用。在全新检出中按与 CI 相同的命令安装和验证。
 
+重新构建前，使用应用菜单或 `⌘Q` 完整退出 Agent Workbench。macOS 上仅关窗口会保留主进程和协调进程。构建会更新部分正在使用的产物，包括 Electron 原生绑定。原子发布仅覆盖当前的渲染资源清单，整应用原子发布与热更新留待发行阶段设计。
+
 ```bash
 npm ci --ignore-scripts --registry=https://registry.npmjs.org
 npm run typecheck
@@ -46,9 +48,12 @@ npm run build
 
 ```bash
 npm run test:electron
+npm run test:unit
 npm run test:ui
 npm run test:recovery
 ```
+
+Ubuntu 在构建后复跑 `npm run test:unit`。macOS 在实际 Electron 原生加载后复跑，确认 Electron 产物未覆盖供 Node 使用的 SQLite 绑定。
 
 Node 测试使用锁定的 better-sqlite3 npm 包随附的预构建模块。跳过依赖安装脚本可避免其隐式 node-gyp 下载。桌面构建使用经固定 SHA 校验的官方 Electron 头文件，在隔离目录编译单独的绑定。源码启动或烟测首次需要由固定 Electron npm 包下载本机 Electron 并校验。[npm 安装选项](https://docs.npmjs.com/cli/v11/commands/npm-ci/#ignore-scripts)
 
@@ -64,7 +69,7 @@ Node 测试使用锁定的 better-sqlite3 npm 包随附的预构建模块。跳�
 - 按 npm 锁文件安装依赖，运行类型、静态和格式检查、真实 SQLite 单元测试，构建主进程、预加载、协调进程、渲染资源和 Electron 原生绑定。
 - 检查本次提交的空白错误。
 
-macOS 还运行真实 Electron 原生烟测、公开 UI 和真实协调进程中断恢复。Ubuntu 覆盖仓库、Node 与完整构建。CI 仅上传合成 UI 的 PNG、布局、运行结果及校验清单。工作流只有 `contents: read`，Action 固定完整提交 SHA，Python 工具发行文件固定哈希。检查无需账号秘密或模型额度。
+macOS 还运行真实 Electron 原生烟测、公开 UI 和真实协调进程中断恢复。两个平台都在构建后重跑 Node 单元测试，macOS 先完成 Electron 原生烟测。CI 仅上传合成 UI 的 PNG、布局、运行结果及校验清单。工作流只有 `contents: read`，Action 固定完整提交 SHA，Python 工具发行文件固定哈希。检查无需账号秘密或模型额度。
 
 ## 随功能补充
 

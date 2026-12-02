@@ -163,11 +163,28 @@ async function start(): Promise<void> {
       bridge.invoke(method, event, ...args),
     );
   }
-  app.on("activate", () => {
-    if (!shuttingDown && BrowserWindow.getAllWindows().length === 0)
+  // Both native activation and a second command-line launch reuse this
+  // publication, bridge and utility. During startup, the first call below
+  // covers requests arriving before these dependencies are ready.
+  const openWorkbench = () => {
+    if (shuttingDown) return;
+    const [window] = BrowserWindow.getAllWindows();
+    if (!window) {
       createWindow(bridge, publication.entryURL);
+      return;
+    }
+    if (window.isMinimized()) window.restore();
+    window.focus();
+  };
+  app.on("activate", openWorkbench);
+  app.on("second-instance", openWorkbench);
+  app.once("before-quit", () => {
+    // A failed utility shutdown still leaves command admission closed.
+    // Retrying Quit may drain that utility, but cannot reopen a workbench.
+    app.removeListener("activate", openWorkbench);
+    app.removeListener("second-instance", openWorkbench);
   });
-  createWindow(bridge, publication.entryURL);
+  openWorkbench();
 }
 
 configureStorage();
@@ -175,11 +192,6 @@ app.enableSandbox();
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
-    const window = BrowserWindow.getAllWindows()[0];
-    if (window?.isMinimized()) window.restore();
-    window?.focus();
-  });
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
   });

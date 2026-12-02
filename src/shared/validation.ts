@@ -243,7 +243,7 @@ function parseCreate(fields: JsonRecord): CreateProject {
     };
   });
   if (members.filter((member) => member.role === "coordinator").length !== 1) {
-    throw new InvalidInput("请指定一位主协调者。", "members");
+    throw new InvalidInput("请指定一位主 Agent。", "members");
   }
   if (
     new Set(members.map((member) => member.connectionId)).size !==

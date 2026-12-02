@@ -61,6 +61,7 @@ jobs:
       - name: Run the domain tests with real SQLite
         run: npm run test:unit
       - name: Build the desktop app and isolated SQLite binding
+        id: desktop-build
         run: npm run build
       - name: Check whitespace errors
         run: git diff --check HEAD^ HEAD
@@ -74,6 +75,9 @@ jobs:
       - name: Interrupt the owned coordinator and verify read-only recovery
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.native-smoke.outcome == 'success' }}
         run: npm run test:recovery
+      - name: Recheck Node SQLite after the desktop build and native smoke
+        if: ${{ !cancelled() && steps.desktop-build.outcome == 'success' && (runner.os != 'macOS' || steps.native-smoke.outcome == 'success') }}
+        run: npm run test:unit
       # Test invocations each use a fresh evidence directory. Electron profiles,
       # databases and the original journal are outside the uploaded file list.
       - name: Upload synthetic UI evidence

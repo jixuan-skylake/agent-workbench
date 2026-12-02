@@ -10,7 +10,9 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -717,9 +719,9 @@ async function foundation() {
   await missWindow
     .getByRole("button", { name: "选择文件夹", exact: true })
     .click();
-  const duplicateDirectory = missWindow.getByText("此文件夹已关联一个项目。", {
-    exact: true,
-  });
+  const duplicateDirectory = missWindow
+    .getByRole("alert")
+    .filter({ hasText: /已关联.*所有项目.*文件夹.*打开/ });
   const create = missWindow.getByRole("button", {
     name: "创建项目",
     exact: true,
@@ -731,12 +733,25 @@ async function foundation() {
     "重复目录测试",
   );
   await missWindow.getByText(folder, { exact: true }).waitFor();
+  const alias = join(area, "same-project-via-symlink");
+  await symlink(folder, alias, "dir");
+  await application!.evaluate(({ dialog }, filePath) => {
+    dialog.showOpenDialog = async () => ({
+      canceled: false,
+      filePaths: [filePath],
+    });
+  }, alias);
   await missWindow
     .getByRole("button", { name: "重新选择文件夹", exact: true })
     .click();
   await duplicateDirectory.waitFor({ state: "hidden" });
+  await missWindow.getByText(alias, { exact: true }).waitFor();
   await create.click();
   await duplicateDirectory.waitFor();
+  assert.equal(
+    await missWindow.getByLabel("项目名称", { exact: true }).inputValue(),
+    "重复目录测试",
+  );
   const directoryAttempts = directoryJournal.additions.map(
     (entry) => JSON.parse(entry).command.payload,
   );
@@ -751,8 +766,26 @@ async function foundation() {
   );
   assert.deepEqual(counts(), afterRetry);
   await directoryJournal.close();
+  await missWindow
+    .getByRole("button", { name: "所有项目", exact: true })
+    .click();
+  await missWindow
+    .getByRole("heading", { name: "所有项目", exact: true })
+    .waitFor();
+  const originalProject = missWindow.getByRole("button", {
+    name: "打开项目 合成项目",
+    exact: true,
+  });
+  await originalProject
+    .getByText(await realpath(folder), { exact: true })
+    .waitFor();
+  await originalProject.click();
+  await missWindow
+    .getByRole("heading", { name: "合成项目", exact: true })
+    .waitFor();
+  assert.deepEqual(counts(), afterRetry);
   console.log(
-    "PASS duplicate directory keeps draft and choosing again creates a new request and folder token",
+    "PASS same folder and symbolic-link duplicate guide users to the original project without a write",
   );
 }
 

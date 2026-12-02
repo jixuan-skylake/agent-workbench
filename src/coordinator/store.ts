@@ -598,7 +598,7 @@ export class WorkbenchStore {
           ) {
             return fail(
               "PROJECT_EXISTS",
-              "此文件夹已关联一个项目。",
+              "此文件夹已关联项目。请到“所有项目”按文件夹路径查找并打开已有项目。",
               "directoryToken",
             );
           }

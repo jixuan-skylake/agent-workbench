@@ -1,7 +1,9 @@
 /**
  * Main-process directory authorization. The native chooser supplies an original
  * path, and the lease records exactly which live filesystem object it selected.
- * A lease grants a one-time project-registration attempt, never file access.
+ * Failed registration can be retried until the first successful creation,
+ * expiry, a replacement selection, or the end of the owning document.
+ * Directory leases authorize registration only.
  */
 import { randomUUID } from "node:crypto";
 import { constants, realpath } from "node:fs";

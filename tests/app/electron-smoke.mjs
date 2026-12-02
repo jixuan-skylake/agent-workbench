@@ -6,6 +6,7 @@
 /* global window, document, process, setTimeout, clearTimeout */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { execFile } from "node:child_process";
 import console from "node:console";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -24,16 +25,23 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { URL, fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import electronPath from "electron";
 import { _electron as electron } from "playwright";
 import { publishRendererResources } from "../../scripts/renderer-resources.mjs";
+import {
+  hasExited,
+  identifyOwnedElectron,
+  waitUntil,
+} from "../ui/recovery.spec.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const area = await mkdtemp(join(tmpdir(), "workbench-electron-smoke-"));
 const userData = join(area, "normal");
 const selected = join(area, "project");
 const binding = join(root, "dist/native/electron/better_sqlite3.node");
+const runElectron = promisify(execFile);
 const checks = [];
 let running;
 
@@ -66,6 +74,115 @@ async function exit() {
     await running.close();
     running = undefined;
   }
+}
+
+/** A real same-profile command reaches this app through Electron's lock. */
+async function relaunchPrimary({ minimized = false } = {}) {
+  const profileArg = `--workbench-test-user-data=${userData}`;
+  await running.evaluate(
+    ({ app, BrowserWindow }, { profileArg, minimized }) => {
+      const calls = [];
+      if (minimized) {
+        // Model a minimized window at the OS boundary. Real restore and focus
+        // would put the smoke window on the operator's desktop.
+        const [window] = BrowserWindow.getAllWindows();
+        window.isMinimized = () => true;
+        window.restore = () => calls.push("restore");
+        window.focus = () => calls.push("focus");
+      }
+      app.smokeRelaunch = new Promise((resolve) => {
+        const timeout = setTimeout(() => resolve(null), 10_000);
+        app.once("second-instance", (_event, argv) => {
+          clearTimeout(timeout);
+          resolve({
+            onProfile: argv.includes(profileArg),
+            windows: BrowserWindow.getAllWindows().map((window) => window.id),
+            calls,
+          });
+        });
+      });
+    },
+    { profileArg, minimized },
+  );
+  // Launch the same Electron entry as npm start. Only the synthetic profile
+  // and hidden-window arguments differ from the public start command.
+  const launch = runElectron(
+    electronPath,
+    [root, profileArg, "--workbench-test-hidden"],
+    { cwd: root, env: { ...process.env, NODE_ENV: "test" }, timeout: 10_000 },
+  );
+  assert.ok(launch.child.pid);
+  assert.notEqual(launch.child.pid, running.process().pid);
+  await launch;
+  assert.equal(launch.child.exitCode, 0);
+  const received = await running.evaluate(({ app }) => app.smokeRelaunch);
+  assert.equal(
+    received?.onProfile,
+    true,
+    "primary missed the real second instance",
+  );
+  return received;
+}
+
+/** Close the only native window and relaunch without restarting its ledger. */
+async function checkReopen(project) {
+  const original = await identifyOwnedElectron(running, userData);
+  const before = ledgerCounts();
+  const closed = await running.evaluate(({ app, BrowserWindow }) => {
+    const windows = BrowserWindow.getAllWindows();
+    const ids = windows.map((window) => window.id);
+    return new Promise((resolve) => {
+      const timeout = setTimeout(() => resolve(null), 5000);
+      app.once("window-all-closed", () => {
+        clearTimeout(timeout);
+        resolve({ ids, remaining: BrowserWindow.getAllWindows().length });
+      });
+      windows[0].close();
+    });
+  });
+  assert.ok(closed, "the sole window must emit window-all-closed");
+  assert.equal(closed.ids.length, 1);
+  assert.equal(closed.remaining, 0);
+  assert.equal(hasExited(original.main), false);
+  assert.equal(hasExited(original.worker), false);
+
+  const reopened = await relaunchPrimary();
+  assert.equal(
+    reopened.windows.length,
+    1,
+    "same-profile command must reopen the last-closed window",
+  );
+  assert.notEqual(reopened.windows[0], closed.ids[0]);
+  const page = await running.firstWindow({ timeout: 10_000 });
+  await page
+    .getByRole("button", { name: `打开项目 ${project.name}` })
+    .waitFor({ timeout: 5000 });
+  assert.deepEqual(await page.evaluate(() => window.workbench.listProjects()), {
+    ok: true,
+    value: [project],
+  });
+  assert.deepEqual((await relaunchPrimary()).windows, reopened.windows);
+  const minimized = await relaunchPrimary({ minimized: true });
+  assert.deepEqual(minimized.windows, reopened.windows);
+  assert.deepEqual(minimized.calls, ["restore", "focus"]);
+  const retained = await identifyOwnedElectron(running, userData);
+  for (const role of ["main", "worker"]) {
+    assert.equal(retained[role].pid, original[role].pid);
+    assert.equal(retained[role].started, original[role].started);
+  }
+  assert.deepEqual(ledgerCounts(), before);
+  await exit();
+  await waitUntil(
+    () => hasExited(original.main),
+    "original Electron main did not exit",
+  );
+  await waitUntil(
+    () => hasExited(original.worker),
+    "original coordinator did not exit",
+  );
+  check(
+    "same-profile command reopens one hidden window in the original main and utility; further starts reuse it and route restore before focus",
+  );
 }
 
 /**
@@ -698,7 +815,8 @@ try {
     "actual utility runtime and explicit Electron native binding identified",
   );
 
-  await exit();
+  if (process.platform === "darwin") await checkReopen(created.value.project);
+  else await exit();
   await rename(selected, join(area, "moved-project"));
   const restored = await launch(userData);
   const replay = await restored.evaluate(

@@ -218,7 +218,14 @@ it("shares the same-owner operation, conflicts on different payload, and cannot 
   });
   await expect(
     bridge.invoke("createProject", event(), { ...input, name: "changed" }),
-  ).resolves.toMatchObject(failure("CONFLICT"));
+  ).resolves.toMatchObject({
+    ok: false,
+    error: {
+      code: "CONFLICT",
+      field: "requestId",
+      message: "此请求标识已用于不同的操作或内容。",
+    },
+  });
   await expect(
     bridge.invoke("createProject", event(second), input),
   ).resolves.toMatchObject(failure("FORBIDDEN"));

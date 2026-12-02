@@ -49,9 +49,9 @@ async function listAssets(root, parts = []) {
 }
 
 /**
- * Stage is a clean renderer build containing index.html. Task 3 can pass a
- * Vite output tree. beforeCommit is a build-only test hook for a filesystem
- * failure after copying; production callers omit it.
+ * The build passes the completed Vite output tree as stage, including
+ * index.html and its assets. beforeCommit lets tests inject a filesystem
+ * failure after copying and before the manifest switches generations.
  */
 export async function publishRendererResources(
   stage,

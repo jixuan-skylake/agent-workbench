@@ -121,7 +121,7 @@ function signalWorker(
   process.kill(actual.pid, signal);
 }
 
-async function waitUntil(observe: () => boolean, message: string) {
+export async function waitUntil(observe: () => boolean, message: string) {
   const until = performance.now() + 2500;
   while (!observe()) {
     assert.ok(performance.now() < until, message);
@@ -130,7 +130,10 @@ async function waitUntil(observe: () => boolean, message: string) {
 }
 
 /** Verify the runner's private profile, sandbox, and exact utility service. */
-async function identify(app: ElectronApplication, profile: string) {
+export async function identifyOwnedElectron(
+  app: ElectronApplication,
+  profile: string,
+) {
   const parent = app.process().pid;
   assert.ok(parent);
   const observed = await app.evaluate(({ app, BrowserWindow }) => {
@@ -178,7 +181,7 @@ export async function runWorkerRecovery(fixture: RecoveryFixture) {
   const label = page.getByLabel("自定义连接名称（可选）", exact);
   const name = "中断时待确认的合成连接";
   await label.fill(name);
-  const { main, worker } = await identify(app, fixture.profile);
+  const { main, worker } = await identifyOwnedElectron(app, fixture.profile);
   const before = fixture.counts();
   assert.deepEqual(before, [0, 0, 0, 0, 0]);
   const journal = await fixture.journal(page);
@@ -239,7 +242,7 @@ export async function runWorkerRecovery(fixture: RecoveryFixture) {
   await resumed.page
     .getByText("未找到已提交记录，本次未重做操作", exact)
     .waitFor();
-  const restarted = await identify(resumed.app, fixture.profile);
+  const restarted = await identifyOwnedElectron(resumed.app, fixture.profile);
   assert.equal(matchesIdentity(restarted.main, main), false);
   assert.equal(matchesIdentity(restarted.worker, worker), false);
   const recovered = await fixture.journal(resumed.page);

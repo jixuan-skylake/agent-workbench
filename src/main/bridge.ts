@@ -291,7 +291,11 @@ export class WorkbenchBridge {
       if (flight.payloadKey !== payloadKey) {
         return Promise.resolve({
           ok: false,
-          error: { code: "CONFLICT", message: "相同请求标识已用于不同内容。" },
+          error: {
+            code: "CONFLICT",
+            message: "此请求标识已用于不同的操作或内容。",
+            field: "requestId",
+          },
         });
       }
       // A separate document may only replay a committed receipt. Sharing the
