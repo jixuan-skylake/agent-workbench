@@ -1,0 +1,18 @@
+# 第三方来源与归属
+
+日期：2026-12-02。本仓库当前包含需求、研究文档与静态设计，不包含可运行应用。
+
+## 研究引用
+
+Emdash、vibe-kanban、1code、AionUi 的完整提交 SHA、源码链接和许可证见[开源实现参考](docs/research/OPEN-SOURCE-REFERENCES-20261202.md)。Paperclip 与 Paradev 的文档参考见[产品审查](docs/research/PRODUCT-UX-REVIEW-20261202.md)。本次未复制这些项目的源码、图片或应用二进制；引用机制不表示本项目已经采用其实现。
+
+未来引入第三方代码或资源时，必须记录仓库、完整提交 SHA、文件路径、采用范围、修改内容、许可证和适用 NOTICE，随分发物保留必要归属。不将顶层源码许可证外推给另仓后端、供应商 SDK、认证方式、商标或二进制分发。
+
+## 静态设计资源
+
+- 字体：设计使用 Noto Sans SC 与 Inter，由 Pen 字体服务呈现；PDF 含嵌入字形子集，仓库不单独打包字体文件。官方来源：[Noto CJK](https://github.com/notofonts/noto-cjk)、[Inter](https://github.com/rsms/inter)。两者使用 SIL Open Font License 1.1；本仓库保留 [Noto 许可](design/licenses/noto-cjk-LICENSE)与 [Inter 许可](design/licenses/inter-LICENSE)。后续打包字体文件仍需核对实际采用版本的许可。
+- 图标：Pen 的 Lucide 图标库，导出图中含其图形，原始设计保留图标名称；适用 [ISC 许可证及 Feather 来源的 MIT 归属](https://github.com/lucide-icons/lucide/blob/main/LICENSE)，完整文本见 [design/licenses/lucide-LICENSE](design/licenses/lucide-LICENSE)。未下载或打包图标库二进制。
+- 供应商名称及相关产品名称归各自权利人。设计仅使用文字标识，未使用供应商品牌 Logo。
+- 项目名称、任务、提交短 SHA、会话、消息、用量与文件路径均为合成示例。
+
+本项目许可证不代替上述资源的适用条款。Apache 官方文本来源：[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt)。
