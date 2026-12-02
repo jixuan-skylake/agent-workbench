@@ -449,6 +449,44 @@ it("distinguishes equal short UUID prefixes and counts duplicates within the sam
   );
 });
 
+it("counts a duplicate of a new root on page two without marking a cross-page change", async () => {
+  const priorRoots = Array.from(
+    { length: 25 },
+    (_, index) =>
+      `87654321-abcd-4000-8000-${String(index + 1).padStart(12, "0")}`,
+  );
+  const f = fixture(
+    {
+      listPage: async (_scope, offset) =>
+        ok(
+          offset === 0 ? page(...priorRoots) : page(rootA, rootA.toUpperCase()),
+        ),
+    },
+    25,
+  );
+  const target = await f.grant();
+  const first = value(await f.refresh(target));
+  const second = value(await f.next(target, continuation(first)));
+  expect(first.rows).toHaveLength(25);
+  expect(second.rows).toMatchObject([{ displayLabel: "12345678 · 26" }]);
+  expect(second.state).toMatchObject({
+    status: "partial",
+    reason: "partial-coverage",
+  });
+  expect(second.coverage).toEqual({
+    pageRawCount: 2,
+    pageExcludedCount: 0,
+    pageDuplicateCount: 1,
+    totalScannedPages: 2,
+    totalScannedRawRows: 27,
+    totalVisible: 26,
+  });
+  expect(f.calls).toMatchObject([
+    { offset: 0, limit: 25 },
+    { offset: 25, limit: 25 },
+  ]);
+});
+
 it("orders revisions and keeps coalesced refresh and unchanged revoke idempotent", async () => {
   const response = barrier<Result<ScopedPage>>();
   const f = fixture({ listPage: () => response.enter() });
@@ -472,6 +510,119 @@ it("orders revisions and keeps coalesced refresh and unchanged revoke idempotent
     repeated.state.revision,
   ]).toEqual([0, 1, 3, 4, 4]);
   expect(f.notices).toEqual([{ ...target, state: revoked.state }]);
+});
+
+function failingNotification() {
+  const attempted: CatalogInvalidation[] = [];
+  const invalidate: CatalogPorts["invalidate"] = (_owner, notice) => {
+    attempted.push(notice);
+    throw new Error("/synthetic/private-window/notification-failed");
+  };
+  return { invalidate, attempted };
+}
+
+it("returns the committed revocation even when sending its notice throws", async () => {
+  const { invalidate, attempted } = failingNotification();
+  const f = fixture({ invalidate });
+  const target = await f.grant();
+  const cursor = continuation(value(await f.refresh(target)));
+  const revoked = value(await f.catalog.revoke(f.owner, target));
+  expect(revoked).toEqual({
+    state: {
+      source: target.source,
+      status: "ungranted",
+      reason: null,
+      revision: 4,
+    },
+  });
+  expect(attempted).toEqual([{ ...target, state: revoked.state }]);
+  await expect(f.refresh(target)).resolves.toMatchObject(failure("FORBIDDEN"));
+  expect(value(await f.catalog.grant(f.owner, target)).state.revision).toBe(5);
+  await expect(f.next(target, cursor)).resolves.toMatchObject(
+    failure("FORBIDDEN"),
+  );
+  expect(f.calls).toHaveLength(1);
+});
+
+it("returns the timeout empty page after a failed invalidation notice", async () => {
+  const { invalidate, attempted } = failingNotification();
+  const f = fixture({
+    invalidate,
+    listPage: async (_scope, offset) =>
+      offset === 0
+        ? ok(page(rootA))
+        : {
+            ok: false,
+            error: {
+              code: "SERVICE_UNAVAILABLE",
+              reason: "timeout",
+              message: "/synthetic/private-helper",
+            },
+          },
+  });
+  const target = await f.grant();
+  const cursor = continuation(value(await f.refresh(target)));
+  const interrupted = value(await f.next(target, cursor));
+  expect(interrupted).toEqual({
+    viewId: target.viewId,
+    state: {
+      source: target.source,
+      status: "interrupted",
+      reason: "timeout",
+      revision: 5,
+    },
+    rows: [],
+    observedAt: null,
+    continuation: null,
+    coverage: {
+      pageRawCount: 0,
+      pageExcludedCount: 0,
+      pageDuplicateCount: 0,
+      totalScannedPages: 0,
+      totalScannedRawRows: 0,
+      totalVisible: 0,
+    },
+  });
+  expect(attempted).toEqual([{ ...target, state: interrupted.state }]);
+  await expect(f.next(target, cursor)).resolves.toMatchObject(
+    failure("FORBIDDEN"),
+  );
+  expect(f.calls).toHaveLength(2);
+});
+
+it("cancels active reads when an external invalidation notice throws", async () => {
+  const { invalidate, attempted } = failingNotification();
+  const pendingPage = barrier<Result<ScopedPage>>();
+  const f = fixture({
+    invalidate,
+    listPage: (_scope, offset) =>
+      offset === 0 ? Promise.resolve(ok(page(rootA))) : pendingPage.enter(),
+  });
+  const target = await f.grant();
+  const cursor = continuation(value(await f.refresh(target)));
+  const next = f.next(target, cursor);
+  await pendingPage.entered;
+  expect(
+    f.catalog.invalidateSource(f.owner, target.source, "capture-locked"),
+  ).toBeUndefined();
+  expect(attempted).toEqual([
+    {
+      ...target,
+      state: {
+        source: target.source,
+        status: "ungranted",
+        reason: "capture-locked",
+        revision: 5,
+      },
+    },
+  ]);
+  expect(f.calls[1].signal.aborted).toBe(true);
+  pendingPage.resolve(ok(page(rootB)));
+  await expect(next).resolves.toMatchObject(failure("FORBIDDEN"));
+  await expect(f.next(target, cursor)).resolves.toMatchObject(
+    failure("FORBIDDEN"),
+  );
+  expect(f.calls).toHaveLength(2);
 });
 
 it("allows one same-owner continuation, coalesces its pending requests and rejects consumed replay", async () => {

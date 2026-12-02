@@ -578,11 +578,16 @@ export class Catalog {
     preparing?.abort();
     pending?.controller.abort();
     if (notify) {
-      this.ports.invalidate(owner, {
-        viewId: view.id,
-        source: state.source,
-        state: { ...cleared },
-      });
+      try {
+        this.ports.invalidate(owner, {
+          viewId: view.id,
+          source: state.source,
+          state: { ...cleared },
+        });
+      } catch {
+        // Notification delivery is independent of the committed invalidation.
+        // A failed window send must preserve the cleared state and safe reply.
+      }
     }
     return cleared;
   }
@@ -662,7 +667,12 @@ export class Catalog {
       return interrupted(catalogFailureReason(result.error.reason));
     const page = readSourcePage(result.value, this.#pageSize);
     if (!page) return interrupted("invalid-response");
-    const previouslyScanned = current.scannedPages;
+
+    // Check for overlap before adding this page's UUIDs. A duplicate within
+    // the current page affects coverage without indicating a cross-page change.
+    const overlapsEarlierPage = page.rows.some(({ uuid }) =>
+      current.rootKeys.has(uuid.toLowerCase()),
+    );
     const rows: CatalogRow[] = [];
     for (const row of page.rows) {
       const uuid = row.uuid.toLowerCase();
@@ -690,7 +700,7 @@ export class Catalog {
       status: "partial",
       reason: budget
         ? "budget"
-        : previouslyScanned > 0 && duplicate > 0
+        : overlapsEarlierPage
           ? "changed-while-paging"
           : "partial-coverage",
     });
