@@ -17,6 +17,8 @@ import {
   rename,
   rm,
   symlink,
+  unlink,
+  realpath,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,6 +27,7 @@ import { URL, fileURLToPath, pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import electronPath from "electron";
 import { _electron as electron } from "playwright";
+import { publishRendererResources } from "../../scripts/renderer-resources.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const area = await mkdtemp(join(tmpdir(), "workbench-electron-smoke-"));
@@ -163,10 +166,12 @@ async function checkRuntimeDiagnostic(page) {
   );
 }
 
-/** Copy only known built assets into an isolated app. No working artifacts are changed. */
+/** Exercise v1 compatibility and v2 selection with real hidden windows in an isolated app. */
 async function checkRendererManifest() {
   const appRoot = join(area, "resource-app");
-  const fixtureRoot = join(appRoot, "dist", "renderer");
+  const dist = join(appRoot, "dist");
+  const fixtureRoot = join(dist, "renderer");
+  const manifestPath = join(dist, "renderer-manifest.json");
   for (const name of [
     "main",
     "coordinator",
@@ -174,18 +179,15 @@ async function checkRendererManifest() {
     "native/electron",
     "renderer",
   ]) {
-    await mkdir(join(appRoot, "dist", name), { recursive: true });
+    await mkdir(join(dist, name), { recursive: true });
   }
   for (const name of [
     "main/main.cjs",
     "coordinator/worker.cjs",
     "preload/preload.cjs",
     "native/electron/better_sqlite3.node",
-    "renderer/index.html",
-    "renderer/window-status.js",
-    "renderer-manifest.json",
   ]) {
-    await copyFile(join(root, "dist", name), join(appRoot, "dist", name));
+    await copyFile(join(root, "dist", name), join(dist, name));
   }
   await writeFile(
     join(appRoot, "package.json"),
@@ -195,17 +197,60 @@ async function checkRendererManifest() {
     }),
   );
   await symlink(join(root, "node_modules"), join(appRoot, "node_modules"));
-  const asset = join(fixtureRoot, "window-status.js");
-  const historical = join(fixtureRoot, "historical.js");
-  const outside = join(area, "outside-status.js");
-  await writeFile(outside, "globalThis.__outsideFixtureLoaded = true;");
-  await writeFile(historical, "globalThis.__historicalFixtureLoaded = true;");
-  const page = await launch(join(area, "resource-ledger"), appRoot);
-  await page.waitForFunction(
-    () => document.querySelector('[role="status"]').textContent === "",
+
+  const built = JSON.parse(
+    await readFile(join(root, "dist", "renderer-manifest.json"), "utf8"),
   );
-  const scriptLoaded = (url) =>
-    page.evaluate(
+  assert.equal(built.version, 2);
+  assert.deepEqual(built.files, ["index.html", "window-status.js"]);
+  for (const file of built.files) {
+    await copyFile(
+      join(root, "dist", "renderer", built.generation, file),
+      join(fixtureRoot, file),
+    );
+  }
+  const legacyManifest = JSON.stringify({ version: 1, files: built.files });
+  await writeFile(manifestPath, legacyManifest);
+  const unrelated = join(fixtureRoot, "z.js");
+  await mkdir(unrelated);
+  await writeFile(join(unrelated, "owner.txt"), "legacy unowned path");
+  const stage = join(area, "resource-stage");
+  await mkdir(stage);
+  for (const file of built.files) {
+    await copyFile(join(fixtureRoot, file), join(stage, file));
+  }
+  await writeFile(
+    join(stage, "z.js"),
+    "globalThis.__currentFixtureLoaded = true;",
+  );
+
+  await assert.rejects(
+    publishRendererResources(stage, dist, {
+      async beforeCommit({ generationRoot, pendingManifestPath }) {
+        assert.equal(
+          await readFile(join(generationRoot, "z.js"), "utf8"),
+          "globalThis.__currentFixtureLoaded = true;",
+        );
+        await unlink(pendingManifestPath);
+      },
+    }),
+    { code: "ENOENT" },
+  );
+  assert.equal(await readFile(manifestPath, "utf8"), legacyManifest);
+  const legacy = await launch(join(area, "legacy-resource-ledger"), appRoot);
+  const startupDone = (target) =>
+    target.waitForFunction(
+      () => document.querySelector('[role="status"]').textContent === "",
+    );
+  await startupDone(legacy);
+  assert.equal(
+    await realpath(fileURLToPath(legacy.url())),
+    await realpath(join(fixtureRoot, "index.html")),
+  );
+
+  await publishRendererResources(stage, dist);
+  const scriptLoaded = (target, url) =>
+    target.evaluate(
       (src) =>
         new Promise((resolve) => {
           const script = document.createElement("script");
@@ -216,22 +261,68 @@ async function checkRendererManifest() {
         }),
       url,
     );
-  assert.equal(await scriptLoaded(pathToFileURL(historical).href), false);
-  // This approved filename still exists, but its replacement points outside
-  // the asset tree. The web request must recheck realpath for every load.
-  await rename(asset, join(fixtureRoot, "original-fixture.js"));
-  await symlink(outside, asset);
+  // Use the actual document URL. macOS temporary paths may be exposed via a
+  // symlink alias by Node, while Electron loads from their canonical location.
   assert.equal(
-    await scriptLoaded(pathToFileURL(asset).href + "?fresh=1"),
-    false,
-  );
-  assert.deepEqual(
-    await readFile(historical, "utf8"),
-    "globalThis.__historicalFixtureLoaded = true;",
+    await scriptLoaded(
+      legacy,
+      new URL("window-status.js?retained=1", legacy.url()).href,
+    ),
+    true,
   );
   await exit();
   check(
-    "real renderer loads current assets and denies unlisted history and listed symlink escapes",
+    "real Electron starts the intact v1 after a v2 commit failure and keeps its selected entry through adoption",
+  );
+
+  const deployed = JSON.parse(await readFile(manifestPath, "utf8"));
+  const currentRoot = join(fixtureRoot, deployed.generation);
+  const page = await launch(join(area, "resource-ledger"), appRoot);
+  await startupDone(page);
+  assert.equal(
+    await realpath(fileURLToPath(page.url())),
+    await realpath(join(currentRoot, "index.html")),
+  );
+  assert.equal(
+    await scriptLoaded(page, new URL("z.js", page.url()).href),
+    true,
+  );
+  assert.equal(
+    await scriptLoaded(page, new URL("../window-status.js", page.url()).href),
+    false,
+  );
+
+  const asset = join(currentRoot, "window-status.js");
+  const historical = join(currentRoot, "historical.js");
+  const outside = join(area, "outside-status.js");
+  await writeFile(outside, "globalThis.__outsideFixtureLoaded = true;");
+  await writeFile(historical, "globalThis.__historicalFixtureLoaded = true;");
+  assert.equal(
+    await scriptLoaded(page, new URL("historical.js", page.url()).href),
+    false,
+  );
+  // This approved filename still exists, but now points outside the live
+  // generation. It must fail a fresh Electron request, not load from cache.
+  await rename(asset, join(currentRoot, "original-fixture.js"));
+  await symlink(outside, asset);
+  assert.equal(
+    await scriptLoaded(
+      page,
+      new URL("window-status.js?fresh=1", page.url()).href,
+    ),
+    false,
+  );
+  assert.equal(
+    await readFile(historical, "utf8"),
+    "globalThis.__historicalFixtureLoaded = true;",
+  );
+  assert.equal(
+    await readFile(join(unrelated, "owner.txt"), "utf8"),
+    "legacy unowned path",
+  );
+  await exit();
+  check(
+    "real Electron selects one v2 entry and resource set, and denies old assets and escaping links",
   );
 }
 

@@ -1,9 +1,11 @@
 /**
- * Publish only the regular files made in the current renderer staging tree.
- * The runtime reads a sibling manifest. Existing unrelated files inside dist
- * stay on disk and never enter the manifest. Each known file is replaced by
- * rename, so a stale destination symlink is not followed by a copy.
+ * Publish a complete generation of regular renderer files before replacing its
+ * single manifest pointer. All candidates live on the output volume, and the
+ * final rename is the only update observed by a new application instance. Old
+ * generations and unrelated files stay available at their existing paths.
  */
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import {
   copyFile,
   lstat,
@@ -14,7 +16,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 async function ensureDirectory(path) {
   try {
@@ -32,6 +34,9 @@ async function listAssets(root, parts = []) {
   for (const entry of await readdir(join(root, ...parts), {
     withFileTypes: true,
   })) {
+    if (/[\\:\0]/u.test(entry.name)) {
+      throw new Error("Renderer build contains an invalid resource name.");
+    }
     const next = [...parts, entry.name];
     if (entry.isDirectory()) files.push(...(await listAssets(root, next)));
     else if (entry.isFile()) files.push(next.join("/"));
@@ -43,7 +48,16 @@ async function listAssets(root, parts = []) {
   return files;
 }
 
-export async function publishRendererResources(stage, dist) {
+/**
+ * Stage is a clean renderer build containing index.html. Task 3 can pass a
+ * Vite output tree. beforeCommit is a build-only test hook for a filesystem
+ * failure after copying; production callers omit it.
+ */
+export async function publishRendererResources(
+  stage,
+  dist,
+  { beforeCommit } = {},
+) {
   if (!(await lstat(stage)).isDirectory())
     throw new Error("Invalid renderer staging directory.");
   const files = (await listAssets(stage)).sort();
@@ -53,23 +67,37 @@ export async function publishRendererResources(stage, dist) {
   await ensureDirectory(dist);
   const output = join(dist, "renderer");
   await ensureDirectory(output);
+
+  const generation = `generation-${randomUUID()}`;
+  const generationRoot = join(output, generation);
   const publishing = await mkdtemp(join(dist, ".renderer-publish-"));
-  const temporary = join(publishing, "next");
+  const pendingManifestPath = join(publishing, "manifest.json");
+  let ownsGeneration = false;
+  let adopted = false;
   try {
+    // Exclusive mkdir makes a generation non-reusable even if a name conflicts.
+    await mkdir(generationRoot);
+    ownsGeneration = true;
     for (const file of files) {
       const parts = file.split("/");
-      const name = parts.pop();
-      let parent = output;
-      for (const part of parts) {
-        parent = join(parent, part);
-        await ensureDirectory(parent);
-      }
-      await copyFile(join(stage, ...parts, name), temporary);
-      await rename(temporary, join(parent, name));
+      const target = join(generationRoot, ...parts);
+      await mkdir(dirname(target), { recursive: true });
+      await copyFile(join(stage, ...parts), target, constants.COPYFILE_EXCL);
     }
-    await writeFile(temporary, JSON.stringify({ version: 1, files }) + "\n");
-    await rename(temporary, join(dist, "renderer-manifest.json"));
+    await writeFile(
+      pendingManifestPath,
+      JSON.stringify({ version: 2, generation, files }) + "\n",
+    );
+    await beforeCommit?.({ generationRoot, pendingManifestPath });
+    await rename(pendingManifestPath, join(dist, "renderer-manifest.json"));
+    adopted = true;
   } finally {
-    await rm(publishing, { recursive: true, force: true });
+    // Scratch cleanup must not mask an earlier write failure or report a
+    // successful adoption as failed. Restrict deletion to this invocation.
+    const owned =
+      ownsGeneration && !adopted ? [publishing, generationRoot] : [publishing];
+    await Promise.allSettled(
+      owned.map((path) => rm(path, { recursive: true, force: true })),
+    );
   }
 }

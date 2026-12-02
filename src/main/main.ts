@@ -14,7 +14,6 @@ import {
 } from "electron";
 import { mkdir } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { methods, WorkbenchBridge } from "./bridge.js";
 import { CoordinatorClient } from "./coordinator-client.js";
 import { DirectoryLeases } from "./directories.js";
@@ -22,11 +21,9 @@ import { loadRendererResources } from "./resources.js";
 
 const applicationName = "Agent Workbench";
 const rendererRoot = join(__dirname, "../renderer");
-const uiFile = join(rendererRoot, "index.html");
 const devURL = "http://127.0.0.1:5173/";
 const useDevServer =
   !app.isPackaged && process.argv.includes(`--workbench-dev-url=${devURL}`);
-const uiURL = useDevServer ? devURL : pathToFileURL(uiFile).href;
 const testMode = !app.isPackaged && process.env.NODE_ENV === "test";
 const testUserDataPrefix = "--workbench-test-user-data=";
 const testUserData = testMode
@@ -73,7 +70,7 @@ function lockWindow(window: BrowserWindow, bridge: WorkbenchBridge): void {
   contents.once("destroyed", () => bridge.removeWindow(contents));
 }
 
-function createWindow(bridge: WorkbenchBridge): void {
+function createWindow(bridge: WorkbenchBridge, entryURL: string): void {
   const window = new BrowserWindow({
     width: 1200,
     height: 800,
@@ -92,7 +89,7 @@ function createWindow(bridge: WorkbenchBridge): void {
     },
   });
   lockWindow(window, bridge);
-  void window.loadURL(uiURL).catch(() => {
+  void window.loadURL(entryURL).catch(() => {
     if (!window.isDestroyed())
       dialog.showErrorBox(
         applicationName,
@@ -106,13 +103,18 @@ async function start(): Promise<void> {
   await mkdir(userData, { recursive: true, mode: 0o700 });
   if (shuttingDown) return;
 
-  const approvedResource = useDevServer
-    ? async (input: string) => {
-        try {
-          return new URL(input).origin === new URL(devURL).origin;
-        } catch {
-          return false;
-        }
+  // Resolve both the trusted IPC origin and resource policy once from
+  // the same publication. A later build cannot retarget a live app.
+  const publication = useDevServer
+    ? {
+        entryURL: devURL,
+        allows: async (input: string) => {
+          try {
+            return new URL(input).origin === new URL(devURL).origin;
+          } catch {
+            return false;
+          }
+        },
       }
     : await loadRendererResources(
         rendererRoot,
@@ -127,9 +129,9 @@ async function start(): Promise<void> {
   rendererSession.setPermissionCheckHandler(() => false);
   rendererSession.on("will-download", (event) => event.preventDefault());
   rendererSession.webRequest.onBeforeRequest((request, respond) => {
-    void approvedResource(request.url).then((approved) =>
-      respond({ cancel: !approved }),
-    );
+    void publication
+      .allows(request.url)
+      .then((approved) => respond({ cancel: !approved }));
   });
 
   const worker = utilityProcess.fork(
@@ -149,7 +151,11 @@ async function start(): Promise<void> {
       console.info("[workbench] utility", JSON.stringify(ready.value));
   });
 
-  const bridge = new WorkbenchBridge(coordinator, new DirectoryLeases(), uiURL);
+  const bridge = new WorkbenchBridge(
+    coordinator,
+    new DirectoryLeases(),
+    publication.entryURL,
+  );
   for (const method of methods) {
     ipcMain.handle(`workbench:${method}`, (event, ...args: unknown[]) =>
       bridge.invoke(method, event, ...args),
@@ -157,9 +163,9 @@ async function start(): Promise<void> {
   }
   app.on("activate", () => {
     if (!shuttingDown && BrowserWindow.getAllWindows().length === 0)
-      createWindow(bridge);
+      createWindow(bridge, publication.entryURL);
   });
-  createWindow(bridge);
+  createWindow(bridge, publication.entryURL);
 }
 
 configureStorage();
