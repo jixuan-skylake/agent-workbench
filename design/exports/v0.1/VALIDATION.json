@@ -1,0 +1,171 @@
+{
+  "date": "2026-12-02",
+  "scope": "静态设计导出；非应用运行验收",
+  "pen_native_save_confirmed": true,
+  "pen_root_count": 10,
+  "pen_layout_problems": [],
+  "pen_personal_path_or_secret_markers": [],
+  "assets": [
+    {
+      "path": "design/exports/v0.1/00-visual-system.png",
+      "sha256": "6768ea2940baf6e98a8aedadb0efa7aefc95bd84944e9da232fc13f85af3da1e",
+      "size": 55579,
+      "dimensions": [
+        1440,
+        640
+      ],
+      "pen_node": "GlyHN"
+    },
+    {
+      "path": "design/exports/v0.1/01-connections.png",
+      "sha256": "21af36bb83522a7cc072d8d2cd6d4da3310be58847eeef1f32375acd0b70f928",
+      "size": 95438,
+      "dimensions": [
+        1441,
+        961
+      ],
+      "pen_node": "vvIJW"
+    },
+    {
+      "path": "design/exports/v0.1/02-create-project.png",
+      "sha256": "1b706d4b2ecbfb5235d8e59fecfe8fe37d0b30a481ed386ca018f7571fe3932b",
+      "size": 100046,
+      "dimensions": [
+        1441,
+        961
+      ],
+      "pen_node": "icHxC"
+    },
+    {
+      "path": "design/exports/v0.1/03-project-conversation.png",
+      "sha256": "fc7f328119de12cf233a8c63699b0a1f1081f1b65a8ec96b91f18453fd7ccb9e",
+      "size": 109546,
+      "dimensions": [
+        1441,
+        961
+      ],
+      "pen_node": "rES9B"
+    },
+    {
+      "path": "design/exports/v0.1/04-tasks-activity.png",
+      "sha256": "d4c8f14419e63f8e82b752cc08a7e20faba31d20d5df2a0a05c7f7b807be7a94",
+      "size": 101139,
+      "dimensions": [
+        1441,
+        961
+      ],
+      "pen_node": "COCO0"
+    },
+    {
+      "path": "design/exports/v0.1/05-add-member.png",
+      "sha256": "6ea71d064be659a5f48016362e0a01a9bfa4280b1a27196e597ae77fd81476dd",
+      "size": 179328,
+      "dimensions": [
+        1441,
+        961
+      ],
+      "pen_node": "l7BYz"
+    },
+    {
+      "path": "design/exports/v0.1/05b-member-added.png",
+      "sha256": "4b58011283e249a4705fb85f8fc097bdb18d0c8052b843d9f4870e766ff95bd4",
+      "size": 179515,
+      "dimensions": [
+        1441,
+        961
+      ],
+      "pen_node": "g7IpHp"
+    },
+    {
+      "path": "design/exports/v0.1/06-decisions.png",
+      "sha256": "16a1a0b7344e73528f47d28d9d1a7a58913263bba9d9259b73dc8e1a22ce6fb8",
+      "size": 102304,
+      "dimensions": [
+        1441,
+        961
+      ],
+      "pen_node": "dd0OA"
+    },
+    {
+      "path": "design/exports/v0.1/07-delivery-review.png",
+      "sha256": "fe10dc989e6dc7475d2a11c631cf4647ddd65241901f87772fc60b10f777ef0a",
+      "size": 100849,
+      "dimensions": [
+        1441,
+        961
+      ],
+      "pen_node": "LQ0ib"
+    },
+    {
+      "path": "design/exports/v0.1/08-usage-ledger.png",
+      "sha256": "a5c726977898f202d185aa622149ac9a32c2d42ca753e36aedaf76910ca32e44",
+      "size": 104062,
+      "dimensions": [
+        1441,
+        961
+      ],
+      "pen_node": "BLmH4"
+    },
+    {
+      "path": "design/exports/v0.1/Agent-Workbench-v0.1.pdf",
+      "sha256": "330835358827b9731dc35a5540559995f74a0bb5d0472eb9ba770ac51ad250b2",
+      "size": 5857063,
+      "pages": 10,
+      "page_dimensions": [
+        [
+          1440,
+          640
+        ],
+        [
+          1441,
+          961
+        ],
+        [
+          1441,
+          961
+        ],
+        [
+          1441,
+          961
+        ],
+        [
+          1441,
+          961
+        ],
+        [
+          1441,
+          961
+        ],
+        [
+          1441,
+          961
+        ],
+        [
+          1441,
+          961
+        ],
+        [
+          1441,
+          961
+        ],
+        [
+          1441,
+          961
+        ]
+      ]
+    }
+  ],
+  "png_review": "独立产品与视觉角色均重看全部10张，重要问题修订后无阻断；最后04/07文案由视觉复核",
+  "pdf_review": "独立视觉角色逐页看全部10页Poppler渲染，无可见缺字、错位、裁切；不保证所有阅读器",
+  "pdf_render_warning": "Poppler: Bad bounding box in Type 3 glyph; 保留原生PDF与警告，未修改字体",
+  "dimension_check_initial_failure": "初次检查把导出预期误设为画布1440x960；Pen原生导出计入1px居中描边，实际PNG/PDF均1441x961。按原生bounds与描边重新核对，未改缩放或裁图。",
+  "unverified": [
+    "交互",
+    "响应式",
+    "键盘焦点",
+    "辅助技术",
+    "真实适配器",
+    "真实用量",
+    "长会话性能"
+  ]
+}
