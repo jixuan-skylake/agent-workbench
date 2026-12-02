@@ -1,0 +1,30 @@
+{
+  "name": "agent-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": "24.23.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src tests/app eslint.config.mjs vitest.config.ts",
+    "format:check": "prettier --check package.json tsconfig.json eslint.config.mjs vitest.config.ts src tests/app",
+    "test:unit": "vitest run",
+    "build": "tsc --ignoreConfig --target ES2023 --module NodeNext --strict --esModuleInterop --skipLibCheck --types node --rootDir src --outDir dist --declaration src/shared/contracts.ts src/shared/validation.ts src/coordinator/store.ts"
+  },
+  "dependencies": {
+    "better-sqlite3": "13.2.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/better-sqlite3": "9.6.0",
+    "@types/node": "24.19.4",
+    "eslint": "10.16.0",
+    "prettier": "3.10.1",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.2"
+  }
+}

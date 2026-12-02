@@ -45,5 +45,22 @@ jobs:
         run: python -B -m unittest discover -s tests/repository -v
       - name: Validate tracked repository and design exports
         run: python -B scripts/check_repository.py
+      - name: Set up Node for domain checks
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Install npm dependencies from the lockfile
+        run: npm ci
+      - name: Check TypeScript types
+        run: npm run typecheck
+      - name: Lint TypeScript and JavaScript
+        run: npm run lint
+      - name: Check TypeScript and JavaScript formatting
+        run: npm run format:check
+      - name: Run the domain tests with real SQLite
+        run: npm run test:unit
+      - name: Build the domain package
+        run: npm run build
       - name: Check whitespace errors
         run: git diff --check HEAD^ HEAD

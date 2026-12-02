@@ -1,6 +1,6 @@
 # 第三方来源与归属
 
-日期：2026-12-02。本仓库当前包含需求、研究文档与静态设计，不包含可运行应用。
+日期：2026-12-02。本仓库包含需求、研究文档、静态设计和本地项目基础代码。
 
 ## 研究引用
 
@@ -20,3 +20,8 @@ Emdash、vibe-kanban、1code、AionUi 的完整提交 SHA、源码链接和许�
 ## 开发与 CI 工具
 
 基础质量检查使用 [Ruff](https://github.com/astral-sh/ruff)、[markdown-it-py](https://github.com/executablebooks/markdown-it-py)、[mdurl](https://github.com/executablebooks/mdurl) 与 GitHub 官方 [checkout](https://github.com/actions/checkout)、[setup-python](https://github.com/actions/setup-python) Action，均为 MIT 许可的开发/CI 工具。版本或完整提交 SHA 与发行文件哈希在配置中固定；当前不将工具打包进产品或复制其源码。应用依赖和分发清单需在实际采用时另行登记。
+
+## 本地项目基础依赖
+
+- [better-sqlite3 13.2.0](https://github.com/WiseLibs/better-sqlite3)（MIT）用于协调进程同步访问 SQLite。其原生依赖包含 [SQLite](https://www.sqlite.org/copyright.html)（公有领域）。此阶段以 npm 安装并在 Node.js 24.23.0 加载；分发原生模块时须保留其适用许可证原文。
+- 检查和构建工具包括 [TypeScript](https://github.com/microsoft/TypeScript)（Apache-2.0）、[ESLint](https://github.com/eslint/eslint)、[typescript-eslint](https://github.com/typescript-eslint/typescript-eslint)、[Prettier](https://github.com/prettier/prettier)、[Vitest](https://github.com/vitest-dev/vitest) 和 [DefinitelyTyped](https://github.com/DefinitelyTyped/DefinitelyTyped) 类型声明（均为 MIT），及 [GitHub setup-node](https://github.com/actions/setup-node) Action（MIT）。直接和传递 npm 版本及完整性哈希见 [package-lock.json](package-lock.json)，Action 的版本固定在 CI 工作流。
