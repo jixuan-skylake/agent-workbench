@@ -6,4 +6,17 @@ export default [
   { ignores: ["dist/**", "build/**", ".local/**", ".superpowers/**"] },
   javascript.configs.recommended,
   ...tseslint.configs.recommended,
+  {
+    files: ["src/renderer/**/*.{ts,tsx}", "tests/ui/**/*.ts"],
+    languageOptions: {
+      globals: {
+        window: "readonly",
+        document: "readonly",
+        localStorage: "readonly",
+        crypto: "readonly",
+        TextEncoder: "readonly",
+        HTMLElement: "readonly",
+      },
+    },
+  },
 ];

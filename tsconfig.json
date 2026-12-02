@@ -5,7 +5,15 @@
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": ["node", "vite/client"],
+    "jsx": "react-jsx"
   },
-  "include": ["src/**/*.ts", "tests/app/**/*.ts", "vitest.config.ts"]
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "tests/app/**/*.ts",
+    "tests/ui/**/*.ts",
+    "vite.config.ts",
+    "vitest.config.ts"
+  ]
 }

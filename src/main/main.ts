@@ -72,8 +72,10 @@ function lockWindow(window: BrowserWindow, bridge: WorkbenchBridge): void {
 
 function createWindow(bridge: WorkbenchBridge, entryURL: string): void {
   const window = new BrowserWindow({
-    width: 1200,
-    height: 800,
+    width: 1440,
+    height: 960,
+    minWidth: 1000,
+    minHeight: 700,
     title: applicationName,
     show: !testHidden,
     webPreferences: {

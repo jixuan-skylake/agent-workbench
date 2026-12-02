@@ -21,6 +21,7 @@ import { URL, fileURLToPath } from "node:url";
 import { rebuild } from "@electron/rebuild";
 import { build } from "esbuild";
 import { extract } from "tar";
+import { build as buildRenderer } from "vite";
 import { publishRendererResources } from "./renderer-resources.mjs";
 
 /* global fetch, AbortSignal */
@@ -157,14 +158,20 @@ try {
     external: ["electron", "better-sqlite3"],
     logLevel: "info",
   });
-  await copyFile(
-    join(root, "src/main/window.html"),
-    join(rendererStage, "index.html"),
-  );
-  await copyFile(
-    join(root, "src/main/window-status.js"),
-    join(rendererStage, "window-status.js"),
-  );
+  await buildRenderer({
+    configFile: join(root, "vite.config.ts"),
+    build: { outDir: rendererStage, emptyOutDir: false },
+  });
+  // Retain each installed MIT notice beside the compiled renderer for
+  // redistribution, including React DOM's bundled scheduler.
+  const notices = join(rendererStage, "licenses");
+  await mkdir(notices);
+  for (const dependency of ["react", "react-dom", "scheduler"]) {
+    await copyFile(
+      join(installed(dependency), "LICENSE"),
+      join(notices, `${dependency}.txt`),
+    );
+  }
   await publishRendererResources(rendererStage, dist);
 } finally {
   await rm(staging, { recursive: true, force: true });

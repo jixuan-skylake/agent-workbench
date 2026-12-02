@@ -25,3 +25,9 @@ Emdash、vibe-kanban、1code、AionUi 的完整提交 SHA、源码链接和许�
 
 - [better-sqlite3 13.2.0](https://github.com/WiseLibs/better-sqlite3)（MIT）用于协调进程同步访问 SQLite。其原生依赖包含 [SQLite](https://www.sqlite.org/copyright.html)（公有领域）。此阶段以 npm 安装并在 Node.js 24.23.0 加载；分发原生模块时须保留其适用许可证原文。
 - 检查和构建工具包括 [TypeScript](https://github.com/microsoft/TypeScript)（Apache-2.0）、[ESLint](https://github.com/eslint/eslint)、[typescript-eslint](https://github.com/typescript-eslint/typescript-eslint)、[Prettier](https://github.com/prettier/prettier)、[Vitest](https://github.com/vitest-dev/vitest) 和 [DefinitelyTyped](https://github.com/DefinitelyTyped/DefinitelyTyped) 类型声明（均为 MIT），及 [GitHub setup-node](https://github.com/actions/setup-node) Action（MIT）。直接和传递 npm 版本及完整性哈希见 [package-lock.json](package-lock.json)，Action 的版本固定在 CI 工作流。
+
+
+## 桌面渲染界面
+
+- [React 与 React DOM 19.3.1](https://github.com/facebook/react) 及 React DOM 依赖的 Scheduler 0.28.0 均使用 MIT 许可。构建将三个实际安装包的许可证原文保留在所发布渲染资源的 `licenses/` 下，React 及 Scheduler 源自同一项目。界面仅使用系统可用字体及自身绘制的样式图形。
+- [Vite 8.4.1](https://github.com/vitejs/vite) 负责本地静态构建，`@types/react` 19.3.3、`@types/react-dom` 19.3.0 及其依赖 `csstype` 3.2.4 提供开发时的类型定义，均使用 MIT 许可。解析版本与完整性哈希见 [package-lock.json](package-lock.json)。

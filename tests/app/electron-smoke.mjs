@@ -22,7 +22,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { URL, fileURLToPath, pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import electronPath from "electron";
@@ -202,23 +202,39 @@ async function checkRendererManifest() {
     await readFile(join(root, "dist", "renderer-manifest.json"), "utf8"),
   );
   assert.equal(built.version, 2);
-  assert.deepEqual(built.files, ["index.html", "window-status.js"]);
+  assert.ok(built.files.includes("index.html"));
+  const appScript = built.files.find((file) =>
+    /^assets\/[^/]+\.js$/.test(file),
+  );
+  assert.ok(appScript, "Vite bundle must be an approved resource");
+  assert.ok(built.files.some((file) => /^assets\/[^/]+\.css$/.test(file)));
+  const stage = join(area, "resource-stage");
+  await mkdir(stage);
   for (const file of built.files) {
+    const output = join(fixtureRoot, file);
+    const staged = join(stage, file);
+    await mkdir(dirname(output), { recursive: true });
+    await mkdir(dirname(staged), { recursive: true });
     await copyFile(
       join(root, "dist", "renderer", built.generation, file),
-      join(fixtureRoot, file),
+      output,
     );
+    await copyFile(output, staged);
   }
-  const legacyManifest = JSON.stringify({ version: 1, files: built.files });
+  // A legacy-only asset tests access while v1 is live and exclusion once v2
+  // is adopted, separate from the real product bundle used to load both UIs.
+  await writeFile(
+    join(fixtureRoot, "legacy-only.js"),
+    "globalThis.__legacyResource = true;",
+  );
+  const legacyManifest = JSON.stringify({
+    version: 1,
+    files: [...built.files, "legacy-only.js"],
+  });
   await writeFile(manifestPath, legacyManifest);
   const unrelated = join(fixtureRoot, "z.js");
   await mkdir(unrelated);
   await writeFile(join(unrelated, "owner.txt"), "legacy unowned path");
-  const stage = join(area, "resource-stage");
-  await mkdir(stage);
-  for (const file of built.files) {
-    await copyFile(join(fixtureRoot, file), join(stage, file));
-  }
   await writeFile(
     join(stage, "z.js"),
     "globalThis.__currentFixtureLoaded = true;",
@@ -240,7 +256,7 @@ async function checkRendererManifest() {
   const legacy = await launch(join(area, "legacy-resource-ledger"), appRoot);
   const startupDone = (target) =>
     target.waitForFunction(
-      () => document.querySelector('[role="status"]').textContent === "",
+      () => document.getElementById("startup-status")?.textContent === "",
     );
   await startupDone(legacy);
   assert.equal(
@@ -266,7 +282,7 @@ async function checkRendererManifest() {
   assert.equal(
     await scriptLoaded(
       legacy,
-      new URL("window-status.js?retained=1", legacy.url()).href,
+      new URL("legacy-only.js?retained=1", legacy.url()).href,
     ),
     true,
   );
@@ -288,11 +304,11 @@ async function checkRendererManifest() {
     true,
   );
   assert.equal(
-    await scriptLoaded(page, new URL("../window-status.js", page.url()).href),
+    await scriptLoaded(page, new URL("../legacy-only.js", page.url()).href),
     false,
   );
 
-  const asset = join(currentRoot, "window-status.js");
+  const asset = join(currentRoot, appScript);
   const historical = join(currentRoot, "historical.js");
   const outside = join(area, "outside-status.js");
   await writeFile(outside, "globalThis.__outsideFixtureLoaded = true;");
@@ -306,10 +322,7 @@ async function checkRendererManifest() {
   await rename(asset, join(currentRoot, "original-fixture.js"));
   await symlink(outside, asset);
   assert.equal(
-    await scriptLoaded(
-      page,
-      new URL("window-status.js?fresh=1", page.url()).href,
-    ),
+    await scriptLoaded(page, new URL(`${appScript}?fresh=1`, page.url()).href),
     false,
   );
   assert.equal(
@@ -338,7 +351,7 @@ async function checkBadLedger(directory, reason, prepare) {
   assert.equal(result.error.reason, reason);
   await page.waitForFunction(
     (message) =>
-      document.querySelector('[role="status"]').textContent === message,
+      document.getElementById("startup-status")?.textContent === message,
     result.error.message,
   );
   await exit();
@@ -489,7 +502,7 @@ try {
     ),
   );
   await page.waitForFunction(
-    () => document.querySelector('[role="status"]').textContent === "",
+    () => document.getElementById("startup-status")?.textContent === "",
   );
   check(
     "production utilityProcess returns an empty SQLite ledger and the hidden test window finishes startup",
