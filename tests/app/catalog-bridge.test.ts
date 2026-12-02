@@ -5,7 +5,14 @@
  */
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, realpath, rename, rm } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rename,
+  rm,
+  symlink,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -247,6 +254,27 @@ it("rejects a forged page UUID and invalidates a replacement at the registered p
   expect(list).toHaveBeenCalledTimes(1);
 });
 
+it.each(["missing", "changed canonical target"])(
+  "open reports a fixed directory error when the registered folder is %s",
+  async (condition) => {
+    const oldRoot = join(area, "moved-project");
+    await rename(root, oldRoot);
+    if (condition === "changed canonical target") await symlink(oldRoot, root);
+    expect(
+      await bridge.invoke("openCatalog", senderEvent(win), { projectId, n: 1 }),
+    ).toEqual({
+      ok: false,
+      error: {
+        code: "DIRECTORY_UNAVAILABLE",
+        message: "项目文件夹不可用，无法打开会话目录。",
+      },
+    });
+    expect(notices).toEqual([]);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
+  },
+);
+
 it("untrustedAfterNavigation drops an in-flight source reply and does not send to its successor", async () => {
   const target = await open();
   await grant(target);
@@ -306,7 +334,7 @@ async function observationHelpers() {
       },
     );
   }
-  return { reduceObservation, grantedObservation };
+  return { reduceObservation, grantedObservation, emptyObservation };
 }
 
 function appliedPage(target: CatalogTarget, state: SourceState): CatalogPage {
@@ -425,6 +453,164 @@ it("outOfOrderRevokeNotification cannot resurrect a page or overwrite a newer gr
   expect(
     reduceObservation(regranted, { type: "invalidate", state: revoked }),
   ).toEqual(regranted);
+});
+
+it("duplicate revoke notification preserves a new grant before its reply", async () => {
+  const { reduceObservation, grantedObservation } = await observationHelpers();
+  const target = await open();
+  expect(value(await grant(target)).granted).toBe(true);
+  const revoking = reduceObservation(grantedObservation(), {
+    type: "revoke-start",
+  });
+  const revoked = reduceObservation(revoking, {
+    type: "revoke-result",
+    intent: revoking.intent,
+    ...value(await revoke(target)),
+  });
+  const waiting = reduceObservation(revoked, { type: "grant-start" });
+  const duplicate = reduceObservation(waiting, {
+    type: "invalidate",
+    state: notices.at(-1)!.state,
+  });
+  expect(duplicate).toBe(waiting);
+  expect(duplicate.operation).toBe("grant");
+  const regranted = reduceObservation(duplicate, {
+    type: "grant-result",
+    intent: waiting.intent,
+    ...value(await grant(target)),
+  });
+  expect(regranted).toMatchObject({
+    authorized: true,
+    operation: null,
+    state: { status: "idle", revision: 3 },
+  });
+  value(await revoke(target));
+  expect(await read(target)).toMatchObject(denied);
+  expect(list).not.toHaveBeenCalled();
+});
+
+it.each([2, 3])(
+  "keeps invalidation R3 when an obsolete grant callback carries R%i",
+  async (approval) => {
+    const { reduceObservation, emptyObservation } = await observationHelpers();
+    const revoked = emptyObservation({ ...initial, revision: 1 });
+    const waiting = reduceObservation(revoked, { type: "grant-start" });
+    const locked = reduceObservation(waiting, {
+      type: "invalidate",
+      state: { ...initial, reason: "capture-locked", revision: 3 },
+    });
+    expect(locked).toMatchObject({
+      authorized: false,
+      operation: null,
+      rows: [],
+      continuation: null,
+      state: { reason: "capture-locked", revision: 3 },
+    });
+    const final = reduceObservation(locked, {
+      type: "grant-result",
+      intent: waiting.intent,
+      granted: true,
+      state: { source, status: "idle", reason: null, revision: approval },
+    });
+    // A previous or duplicate revision cannot reauthorize this source.
+    expect(final).toMatchObject({
+      authorized: false,
+      pendingGrantIntent: null,
+      state: locked.state,
+    });
+  },
+);
+
+it("a locked notice generated before a new grant allows its later, current approval", async () => {
+  const { reduceObservation, emptyObservation } = await observationHelpers();
+  const target = await open();
+  bridge.setCatalogCaptureLock(source, true);
+  const oldLock = notices.at(-1)!.state;
+  expect(oldLock).toMatchObject({ revision: 1, reason: "capture-locked" });
+  bridge.setCatalogCaptureLock(source, false);
+
+  const shown = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<"approved">();
+  confirm.mockImplementationOnce(() => {
+    shown.resolve();
+    return answer.promise;
+  });
+  const waiting = reduceObservation(emptyObservation(initial), {
+    type: "grant-start",
+  });
+  const pending = grant(target);
+  await shown.promise;
+  const locked = reduceObservation(waiting, {
+    type: "invalidate",
+    state: oldLock,
+  });
+  expect(locked).toMatchObject({
+    authorized: false,
+    operation: null,
+    rows: [],
+    state: oldLock,
+  });
+  answer.resolve("approved");
+  const approved = value(await pending);
+  expect(approved).toMatchObject({
+    granted: true,
+    state: { status: "idle", revision: 2 },
+  });
+  const arrived = {
+    type: "grant-result",
+    intent: waiting.intent,
+    ...approved,
+  } as const;
+  expect(reduceObservation(locked, arrived)).toMatchObject({
+    authorized: true,
+    operation: null,
+    state: approved.state,
+  });
+  const revokedLocally = reduceObservation(locked, { type: "revoke-start" });
+  expect(reduceObservation(revokedLocally, arrived)).toBe(revokedLocally);
+  value(await revoke(target));
+  expect(await read(target)).toMatchObject(denied);
+});
+
+it("a lock generated after confirmation starts makes the core refuse the original grant", async () => {
+  const { reduceObservation, emptyObservation } = await observationHelpers();
+  const target = await open();
+  const shown = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<"approved">();
+  confirm.mockImplementationOnce(() => {
+    shown.resolve();
+    return answer.promise;
+  });
+  const waiting = reduceObservation(emptyObservation(initial), {
+    type: "grant-start",
+  });
+  const pending = grant(target);
+  await shown.promise;
+  bridge.setCatalogCaptureLock(source, true);
+  const locked = reduceObservation(waiting, {
+    type: "invalidate",
+    state: notices.at(-1)!.state,
+  });
+  bridge.setCatalogCaptureLock(source, false);
+  answer.resolve("approved");
+  const rejected = await pending;
+  expect(rejected).toMatchObject(denied);
+  if (rejected.ok) throw new Error("An invalidated grant must fail.");
+  expect(
+    reduceObservation(locked, {
+      type: "error",
+      intent: waiting.intent,
+      error: rejected.error,
+    }),
+  ).toMatchObject({
+    authorized: false,
+    operation: null,
+    rows: [],
+    error: "",
+    state: { revision: 1, reason: "capture-locked" },
+  });
+  expect(await read(target)).toMatchObject(denied);
+  expect(list).not.toHaveBeenCalled();
 });
 
 it("coordinator failure invalidates the active view and prevents directory reopening", async () => {

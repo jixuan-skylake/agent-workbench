@@ -1,6 +1,6 @@
 /** Public layout and keyboard checks against the built, hidden Electron app. */
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { build } from "esbuild";
 import {
@@ -57,6 +57,33 @@ export async function publicCatalogPreservesCoordinator(
   );
   assert.equal(await composer.isDisabled(), true);
   assert.equal(await project.isVisible(), true);
+
+  // The public fixture owns both the userData and project as siblings. Verify
+  // the registered path before temporarily removing only this test folder.
+  const userData = await app.evaluate(({ app }) => app.getPath("userData"));
+  const fixtureFolder = await realpath(
+    join(userData, "..", "synthetic-project"),
+  );
+  assert.equal(await page.getByText(fixtureFolder, { exact: true }).count(), 1);
+  const movedFolder = fixtureFolder + "-r1-moved";
+  await main.click();
+  await catalog.waitFor({ state: "hidden" });
+  await rename(fixtureFolder, movedFolder);
+  try {
+    await directory.click();
+    const alert = catalog.getByRole("alert");
+    await alert.waitFor();
+    assert.equal(
+      await alert.innerText(),
+      "项目文件夹不可用，无法打开会话目录。",
+    );
+    assert.equal(await catalog.getByRole("heading", { level: 3 }).count(), 0);
+  } finally {
+    await rename(movedFolder, fixtureFolder);
+  }
+  await main.click();
+  await catalog.waitFor({ state: "hidden" });
+  await enterWithKeyboard();
 
   const session = await page.context().newCDPSession(page);
   async function setZoom(factor: number) {
@@ -217,15 +244,26 @@ export async function verifyCatalogRendererRaces(
     };
     const roots = page.getByRole("list", { name: "已加载的根会话" });
     const invoke = (
-      mode: "lock" | "hold" | "late-page" | "late-revoke" | "unlock",
+      mode:
+        | "lock"
+        | "hold"
+        | "late-page"
+        | "late-revoke"
+        | "unlock"
+        | "hold-grant"
+        | "revoke-notice"
+        | "late-grant"
+        | "probe-revoked"
+        | "hold-lock"
+        | "capture-notice",
     ) =>
       page.evaluate((action) => {
         const fixture = window as Window & {
-          fixtureControl?(action: string): void;
+          fixtureControl?(action: string): unknown;
         };
         if (!fixture.fixtureControl)
           throw new Error("Missing isolated catalog fixture.");
-        fixture.fixtureControl(action);
+        return fixture.fixtureControl(action);
       }, mode);
     async function showRoots() {
       await controls.grant.click();
@@ -288,6 +326,57 @@ export async function verifyCatalogRendererRaces(
     assert.equal(await controls.refresh.count(), 0);
     await invoke("unlock");
     await showRoots();
+
+    await controls.revoke.click();
+    await invoke("late-revoke");
+    await controls.grant.waitFor();
+    await invoke("hold-grant");
+    await controls.grant.click();
+    const pendingGrant = page.getByText("等待授权确认", { exact: true });
+    await pendingGrant.waitFor();
+    await invoke("revoke-notice");
+    await invoke("late-grant");
+    await controls.refresh.waitFor();
+    await controls.revoke.waitFor();
+    await controls.refresh.click();
+    await roots.getByRole("button", { name: /a1111111/ }).waitFor();
+    await page.screenshot({
+      path: join(evidence, "ui-catalog-r1-regranted.png"),
+    });
+
+    await controls.revoke.click();
+    await roots.waitFor({ state: "hidden" });
+    await invoke("late-revoke");
+    await controls.grant.waitFor();
+    const deniedRead = await invoke("probe-revoked");
+    assert.deepEqual(deniedRead, {
+      ok: false,
+      error: { code: "FORBIDDEN", message: "合成授权已撤回" },
+    });
+    console.log(
+      "PASS late duplicate revoke leaves fresh approval usable and subsequent revoke seals the source",
+    );
+
+    // The host generates the lock and releases it before accepting a new
+    // grant. Its delayed lock DTO can still arrive while approval is pending.
+    await invoke("hold-lock");
+    await invoke("unlock");
+    await invoke("hold-grant");
+    await controls.grant.click();
+    await pendingGrant.waitFor();
+    await invoke("capture-notice");
+    await lock.waitFor();
+    assert.equal(await roots.count(), 0);
+    await controls.revoke.waitFor();
+    assert.equal(await controls.refresh.count(), 0);
+    await invoke("late-grant");
+    await controls.refresh.waitFor();
+    await controls.revoke.waitFor();
+    await controls.refresh.click();
+    await roots.getByRole("button", { name: /a1111111/ }).waitFor();
+    console.log(
+      "PASS a delayed earlier lock clears the UI and the new valid approval still becomes usable",
+    );
     console.log(
       "PASS synthetic renderer: paging/filtering, visible capture lock, immediate revoke, out-of-order replies, fresh authorization after reopen",
     );
@@ -328,7 +417,9 @@ const projectId = "d1111111-0000-4000-8000-111111111111";
 const cursor = "e1111111-0000-4000-8000-111111111111";
 const listeners = new Set();
 let viewId, revision, sequence = 0, locked = false, hold = false;
-let releasePage, releaseRevoke;
+let releasePage, releaseRevoke, releaseGrant, latestRevoke, latestLock;
+let holdGrant = false, authorized = false;
+const deniedRead = { ok: false, error: { code: "FORBIDDEN", message: "合成授权已撤回" } };
 const success = (value) => ({ ok: true, value });
 const state = (status, reason = null) => ({ source, status, reason, revision });
 const api = {
@@ -338,6 +429,7 @@ const api = {
     const previousView = viewId;
     viewId = crypto.randomUUID();
     revision = 0;
+    authorized = false;
     const opened = success({ viewId, sources: [state("ungranted")] });
     if (locked && previousView) {
       revision++;
@@ -351,18 +443,28 @@ const api = {
   closeCatalog: async ({n}) => {
     if (n <= sequence) throw new Error("fixture navigation must advance");
     sequence = n;
+    authorized = false;
     return success(null);
   },
   grantCatalogSource: async () => {
-    revision++;
-    return success({ granted: !locked, state: locked ? state("ungranted", "capture-locked") : state("idle") });
+    const approve = () => {
+      revision++;
+      authorized = !locked;
+      return success({ granted: authorized, state: locked ? state("ungranted", "capture-locked") : state("idle") });
+    };
+    if (!holdGrant) return approve();
+    holdGrant = false;
+    return new Promise((resolve) => { releaseGrant = () => resolve(approve()); });
   },
   revokeCatalogSource: async () => {
     revision++;
-    const result = success({ state: state("ungranted") });
+    authorized = false;
+    latestRevoke = state("ungranted");
+    const result = success({ state: latestRevoke });
     return new Promise((resolve) => { releaseRevoke = () => resolve(result); });
   },
   readCatalog: async ({mode}) => {
+    if (!authorized) return deniedRead;
     revision++;
     const first = mode === "refresh";
     const result = success({
@@ -390,15 +492,26 @@ const api = {
 };
 window.fixtureControl = (action) => {
   if (action === "hold") hold = true;
-  if (action === "lock") {
+  if (action === "lock" || action === "hold-lock") {
     locked = true;
+    authorized = false;
     revision++;
-    for (const listener of listeners)
-      listener({ viewId, source, state: state("ungranted", "capture-locked") });
+    latestLock = { viewId, source, state: state("ungranted", "capture-locked") };
+    if (action === "lock")
+      for (const listener of listeners) listener(latestLock);
+  }
+  if (action === "capture-notice") {
+    for (const listener of listeners) listener(latestLock);
   }
   if (action === "unlock") locked = false;
   if (action === "late-page") releasePage();
   if (action === "late-revoke") releaseRevoke();
+  if (action === "hold-grant") holdGrant = true;
+  if (action === "revoke-notice") {
+    for (const listener of listeners) listener({ viewId, source, state: latestRevoke });
+  }
+  if (action === "late-grant") releaseGrant();
+  if (action === "probe-revoked") return api.readCatalog({ viewId, source, mode: "refresh" });
 };
 
 function Fixture() {

@@ -62,17 +62,21 @@ export class MacCatalogPorts implements CatalogPorts {
   async describeProject(projectId: string): Promise<Result<ProjectScope>> {
     const result = await this.coordinator.call("getProject", { projectId });
     if (!result.ok) return result;
-    if (!this.live()) return catalogServiceUnavailable;
     const { project } = result.value;
-    const directory = await inspectDirectory(project.rootPath);
-    // The stored root is canonical. If it is now a symlink into another
-    // directory, do not implicitly authorize the new target.
-    if (
-      !this.live() ||
-      project.id !== projectId ||
-      directory?.canonicalPath !== project.rootPath
-    )
+    if (!this.live() || project.id !== projectId)
       return catalogServiceUnavailable;
+    const directory = await inspectDirectory(project.rootPath);
+    if (!this.live()) return catalogServiceUnavailable;
+    // Preserve directory failure independently of SQLite. A stored canonical
+    // root which now resolves to another target cannot authorize that target.
+    if (directory?.canonicalPath !== project.rootPath)
+      return {
+        ok: false,
+        error: {
+          code: "DIRECTORY_UNAVAILABLE",
+          message: "项目文件夹不可用。",
+        },
+      };
     return { ok: true, value: { projectId, directoryIdentity: directory } };
   }
 

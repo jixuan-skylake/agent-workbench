@@ -21,6 +21,7 @@ type Operation = "grant" | "revoke" | "refresh" | "next";
 type Observation = {
   state: SourceState;
   intent: number;
+  pendingGrantIntent: number | null;
   authorized: boolean;
   operation: Operation | null;
   rows: CatalogRow[];
@@ -49,6 +50,7 @@ export function emptyObservation(state: SourceState): Observation {
   return {
     state,
     intent: 0,
+    pendingGrantIntent: null,
     authorized: false,
     operation: null,
     rows: [],
@@ -82,13 +84,17 @@ export function reduceObservation(
       state.reason === observation.state.reason);
   switch (event.type) {
     case "grant-start":
-    case "revoke-start":
+    case "revoke-start": {
+      const intent = observation.intent + 1;
+      const granting = event.type === "grant-start";
       return {
         ...clearObservation(observation),
-        intent: observation.intent + 1,
+        intent,
+        pendingGrantIntent: granting ? intent : null,
         authorized: false,
-        operation: event.type === "grant-start" ? "grant" : "revoke",
+        operation: granting ? "grant" : "revoke",
       };
+    }
     case "read-start":
       if (!observation.authorized) return observation;
       return {
@@ -100,27 +106,37 @@ export function reduceObservation(
         error: "",
       };
     case "invalidate":
-      if (!acceptsState(event.state)) return observation;
-      // Invalidation and revoke responses may arrive in either order. Both
-      // erase data; an older response can never undo the newer observation.
+      // A revoke reply can publish this revision before its notification.
+      // Equal revisions are idempotent, including during a new local grant.
+      if (event.state.revision <= observation.state.revision)
+        return observation;
       return {
         ...clearObservation(observation),
         state: event.state,
         authorized: false,
+        // A notice generated before this grant can arrive while it waits.
+        // Only its reply can settle it. The core separately seals a grant
+        // when invalidation occurred after preparation began.
+        pendingGrantIntent: observation.pendingGrantIntent,
       };
-    case "grant-result":
-      if (observation.operation !== "grant") return observation;
+    case "grant-result": {
+      if (observation.pendingGrantIntent !== event.intent) return observation;
+      const settled = {
+        ...observation,
+        pendingGrantIntent: null,
+        operation: null,
+      };
       if (
         !acceptsState(event.state) ||
         (event.granted && event.state.revision === observation.state.revision)
       )
-        return { ...observation, operation: null };
+        return settled;
       return {
-        ...observation,
+        ...settled,
         state: event.state,
-        operation: null,
         authorized: event.granted,
       };
+    }
     case "revoke-result":
       if (!acceptsState(event.state)) return observation;
       return {
@@ -154,7 +170,10 @@ export function reduceObservation(
       };
     }
     case "error": {
-      if (observation.operation === null) return observation;
+      if (observation.operation === null)
+        return observation.pendingGrantIntent === event.intent
+          ? { ...observation, pendingGrantIntent: null }
+          : observation;
       // A permission or service error also fails closed when no matching
       // invalidation arrived. Revoke never restores the erased observation.
       const lost =
@@ -164,6 +183,7 @@ export function reduceObservation(
       return {
         ...current,
         authorized: !lost && current.authorized,
+        pendingGrantIntent: null,
         operation: null,
         continuation:
           observation.operation === "next" ? null : current.continuation,
@@ -348,8 +368,10 @@ export function SessionCatalog({
     if (
       !latest ||
       (allow
-        ? latest.authorized || latest.operation !== null
-        : !latest.authorized && latest.operation !== "grant")
+        ? latest.authorized ||
+          latest.operation !== null ||
+          latest.pendingGrantIntent !== null
+        : !latest.authorized && latest.pendingGrantIntent === null)
     )
       return;
     const next = apply(active, source, {
@@ -438,7 +460,7 @@ export function SessionCatalog({
               (state.status !== "unavailable" ||
                 state.reason === "scope-unverified") &&
               state.reason !== "service-unavailable" &&
-              operation !== "grant" &&
+              observation.pendingGrantIntent === null &&
               operation !== "revoke";
             return (
               <li key={source} className="catalog-source">
@@ -467,7 +489,8 @@ export function SessionCatalog({
                         刷新
                       </button>
                     )}
-                    {(authorized || operation === "grant") && (
+                    {(authorized ||
+                      observation.pendingGrantIntent !== null) && (
                       <button
                         type="button"
                         className="catalog-revoke"

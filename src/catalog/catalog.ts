@@ -319,6 +319,14 @@ export class Catalog {
     if (!described.ok && described.error.code === "NOT_FOUND") {
       return failure("NOT_FOUND", "找不到当前项目。");
     }
+    if (!described.ok && described.error.code === "DIRECTORY_UNAVAILABLE") {
+      // Classify the trusted directory failure with a fixed public message.
+      // The port may have details about the local path which stay private.
+      return failure(
+        "DIRECTORY_UNAVAILABLE",
+        "项目文件夹不可用，无法打开会话目录。",
+      );
+    }
     if (!described.ok || described.value.projectId !== requestedId) {
       return failure("SERVICE_UNAVAILABLE", "项目服务暂不可用。");
     }
