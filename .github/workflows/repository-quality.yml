@@ -17,7 +17,7 @@ jobs:
   repository-quality:
     name: repository-quality (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -45,5 +45,52 @@ jobs:
         run: python -B -m unittest discover -s tests/repository -v
       - name: Validate tracked repository and design exports
         run: python -B scripts/check_repository.py
+      - name: Set up Node for domain checks
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Install npm dependencies from the lockfile
+        run: npm ci --ignore-scripts --registry=https://registry.npmjs.org
+      - name: Check TypeScript types
+        run: npm run typecheck
+      - name: Lint TypeScript and JavaScript
+        run: npm run lint
+      - name: Check TypeScript and JavaScript formatting
+        run: npm run format:check
+      - name: Run the domain tests with real SQLite
+        run: npm run test:unit
+      - name: Build the desktop app and isolated SQLite binding
+        id: desktop-build
+        run: npm run build
       - name: Check whitespace errors
         run: git diff --check HEAD^ HEAD
+      - name: Run the sandboxed Electron and native SQLite smoke
+        id: native-smoke
+        if: runner.os == 'macOS'
+        run: npm run test:electron
+      - name: Exercise the public desktop interface
+        if: runner.os == 'macOS'
+        run: npm run test:ui
+      - name: Interrupt the owned coordinator and verify read-only recovery
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.native-smoke.outcome == 'success' }}
+        run: npm run test:recovery
+      - name: Recheck Node SQLite after the desktop build and native smoke
+        if: ${{ !cancelled() && steps.desktop-build.outcome == 'success' && (runner.os != 'macOS' || steps.native-smoke.outcome == 'success') }}
+        run: npm run test:unit
+      # Test invocations each use a fresh evidence directory. Electron profiles,
+      # databases and the original journal are outside the uploaded file list.
+      - name: Upload synthetic UI evidence
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.native-smoke.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: f0-macos-ui-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            .local/task-3-evidence/run-*/ui-*.png
+            .local/task-3-evidence/run-*/layout-*.json
+            .local/task-3-evidence/run-*/native-window-size.json
+            .local/task-3-evidence/run-*/run.json
+            .local/task-3-evidence/run-*/SHA256SUMS.txt
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14

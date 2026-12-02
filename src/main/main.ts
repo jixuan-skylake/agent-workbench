@@ -1,0 +1,260 @@
+/**
+ * Desktop bootstrap: one application instance, one database utility process and
+ * registered sandboxed windows. Project roots are never used as application
+ * working directories. SQLite and provider processes stay outside this window
+ * and no public endpoint can launch a command or read a project file.
+ */
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  session,
+  utilityProcess,
+} from "electron";
+import { mkdir } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { methods, WorkbenchBridge } from "./bridge.js";
+import { CoordinatorClient } from "./coordinator-client.js";
+import { DirectoryLeases } from "./directories.js";
+import { loadRendererResources } from "./resources.js";
+
+const applicationName = "Agent Workbench";
+const rendererRoot = join(__dirname, "../renderer");
+const devURL = "http://127.0.0.1:5173/";
+const useDevServer =
+  !app.isPackaged && process.argv.includes(`--workbench-dev-url=${devURL}`);
+const testMode = !app.isPackaged && process.env.NODE_ENV === "test";
+const testUserDataPrefix = "--workbench-test-user-data=";
+const testUserData = testMode
+  ? process.argv
+      .find((arg) => arg.startsWith(testUserDataPrefix))
+      ?.slice(testUserDataPrefix.length)
+  : undefined;
+const testHidden =
+  testUserData !== undefined &&
+  process.argv.includes("--workbench-test-hidden");
+let coordinator: CoordinatorClient | undefined;
+let shuttingDown = false;
+let shutdownComplete = false;
+
+function configureStorage(): void {
+  app.setName(applicationName);
+  if (testUserData !== undefined) {
+    if (!isAbsolute(testUserData))
+      throw new Error("Test userData path must be absolute.");
+    app.setPath("userData", testUserData);
+  }
+}
+
+function lockWindow(window: BrowserWindow, bridge: WorkbenchBridge): void {
+  const contents = window.webContents;
+  bridge.addWindow(contents, async () => {
+    if (window.isDestroyed()) return null;
+    const result = await dialog.showOpenDialog(window, {
+      title: "选择项目文件夹",
+      properties: ["openDirectory"],
+    });
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-attach-webview", (event) => event.preventDefault());
+  contents.on("will-redirect", (event) => event.preventDefault());
+  contents.on("will-navigate", (event) => event.preventDefault());
+  contents.on("will-frame-navigate", (event) => event.preventDefault());
+  contents.on("did-start-navigation", (event) => {
+    if (event.isMainFrame && !event.isSameDocument)
+      bridge.reloadWindow(contents);
+  });
+  contents.on("render-process-gone", () => bridge.reloadWindow(contents));
+  contents.once("destroyed", () => bridge.removeWindow(contents));
+}
+
+function createWindow(bridge: WorkbenchBridge, entryURL: string): void {
+  const window = new BrowserWindow({
+    width: 1440,
+    height: 960,
+    minWidth: 1000,
+    minHeight: 700,
+    title: applicationName,
+    show: !testHidden,
+    webPreferences: {
+      preload: join(__dirname, "../preload/preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      webviewTag: false,
+    },
+  });
+  lockWindow(window, bridge);
+  void window.loadURL(entryURL).catch(() => {
+    if (!window.isDestroyed())
+      dialog.showErrorBox(
+        applicationName,
+        "无法打开工作台界面。请完整重启应用。",
+      );
+  });
+}
+
+async function start(): Promise<void> {
+  const userData = app.getPath("userData");
+  await mkdir(userData, { recursive: true, mode: 0o700 });
+  if (shuttingDown) return;
+
+  // Resolve both the trusted IPC origin and resource policy once from
+  // the same publication. A later build cannot retarget a live app.
+  const publication = useDevServer
+    ? {
+        entryURL: devURL,
+        allows: async (input: string) => {
+          try {
+            return new URL(input).origin === new URL(devURL).origin;
+          } catch {
+            return false;
+          }
+        },
+      }
+    : await loadRendererResources(
+        rendererRoot,
+        join(__dirname, "../renderer-manifest.json"),
+      );
+  if (shuttingDown) return;
+
+  const rendererSession = session.defaultSession;
+  rendererSession.setPermissionRequestHandler(
+    (_contents, _permission, respond) => respond(false),
+  );
+  rendererSession.setPermissionCheckHandler(() => false);
+  rendererSession.on("will-download", (event) => event.preventDefault());
+  rendererSession.webRequest.onBeforeRequest((request, respond) => {
+    void publication
+      .allows(request.url)
+      .then((approved) => respond({ cancel: !approved }));
+  });
+
+  const worker = utilityProcess.fork(
+    join(__dirname, "../coordinator/worker.cjs"),
+    [
+      join(userData, "workbench.sqlite3"),
+      join(__dirname, "../native/electron/better_sqlite3.node"),
+    ],
+    { serviceName: "Agent Workbench local coordinator" },
+  );
+  coordinator = new CoordinatorClient(worker);
+  void coordinator.ready().then((ready) => {
+    if (!ready.ok)
+      console.warn("[workbench]", ready.error.code, ready.error.reason ?? "");
+    // Safe technical metadata only for isolated app launch verification.
+    if (testMode && ready.ok)
+      console.info("[workbench] utility", JSON.stringify(ready.value));
+  });
+
+  const bridge = new WorkbenchBridge(
+    coordinator,
+    new DirectoryLeases(),
+    publication.entryURL,
+  );
+  for (const method of methods) {
+    ipcMain.handle(`workbench:${method}`, (event, ...args: unknown[]) =>
+      bridge.invoke(method, event, ...args),
+    );
+  }
+  // Both native activation and a second command-line launch reuse this
+  // publication, bridge and utility. During startup, the first call below
+  // covers requests arriving before these dependencies are ready.
+  let restoring: { window: BrowserWindow; cancel: () => void } | undefined;
+  const openWorkbench = () => {
+    if (shuttingDown) return;
+    const [window] = BrowserWindow.getAllWindows();
+    if (!window) {
+      createWindow(bridge, publication.entryURL);
+      return;
+    }
+    if (restoring?.window === window) return;
+    if (window.isMinimized()) {
+      // On macOS restore starts an AppKit transition. Wait for its completion:
+      // focus ignores invisible windows, while show orders the restored window
+      // to the front and makes it key.
+      const cancel = () => {
+        window.removeListener("restore", presentRestored);
+        window.removeListener("closed", cancel);
+        if (restoring?.window === window) restoring = undefined;
+      };
+      const presentRestored = () => {
+        try {
+          if (!shuttingDown && !testHidden && !window.isDestroyed())
+            window.show();
+        } finally {
+          cancel();
+        }
+      };
+      restoring = { window, cancel };
+      window.once("restore", presentRestored);
+      window.once("closed", cancel);
+      window.restore();
+      return;
+    }
+    if (!testHidden) window.focus();
+  };
+  app.on("activate", openWorkbench);
+  app.on("second-instance", openWorkbench);
+  app.once("before-quit", () => {
+    // A failed utility shutdown still leaves command admission closed.
+    // Retrying Quit may drain that utility, but cannot reopen a workbench.
+    restoring?.cancel();
+    app.removeListener("activate", openWorkbench);
+    app.removeListener("second-instance", openWorkbench);
+  });
+  openWorkbench();
+}
+
+configureStorage();
+app.enableSandbox();
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") app.quit();
+  });
+  app.on("before-quit", (event) => {
+    if (shutdownComplete || !coordinator) {
+      shuttingDown = true;
+      return;
+    }
+    event.preventDefault();
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void coordinator.close().then(({ exitObserved }) => {
+      if (exitObserved) {
+        shutdownComplete = true;
+        app.quit();
+      } else {
+        // Retain the single-instance lock while the old utility may still own
+        // the database. A later Quit only retries cleanup of that same handle.
+        shuttingDown = false;
+        console.warn(
+          "[workbench] SERVICE_UNAVAILABLE utility-exit-unconfirmed",
+        );
+        dialog.showErrorBox(
+          applicationName,
+          "尚未确认本地协调进程已退出。工作台保持停用，请再次退出应用以重试，完整退出后再重新打开。",
+        );
+      }
+    });
+  });
+  void app
+    .whenReady()
+    .then(start)
+    .catch(() => {
+      console.warn("[workbench] SERVICE_UNAVAILABLE");
+      dialog.showErrorBox(
+        applicationName,
+        "无法启动本地工作台。请检查应用是否完整安装。",
+      );
+      app.quit();
+    });
+}
