@@ -44,12 +44,17 @@ export async function publicCatalogPreservesCoordinator(
       has: page.getByRole("heading", { level: 3, name, exact: true }),
     });
     await source.getByRole("status").waitFor();
-    const status = name === "Codex" ? "官方读取端点不可用" : "读取入口尚未接入";
+    const status =
+      name === "Claude Code" && process.platform === "darwin"
+        ? "尚未允许读取"
+        : name === "Codex"
+          ? "官方读取端点不可用"
+          : "读取入口尚未接入";
     assert.equal(await source.getByRole("status").innerText(), status);
   }
   assert.equal(
     await catalog.getByRole("button", { name: "允许读取根会话" }).count(),
-    0,
+    process.platform === "darwin" ? 1 : 0,
   );
   assert.equal(
     await catalog.getByRole("list", { name: "已加载的根会话" }).count(),

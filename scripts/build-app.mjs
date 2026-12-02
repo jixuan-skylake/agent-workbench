@@ -37,6 +37,24 @@ const lock = JSON.parse(
 const electronManifest = JSON.parse(
   await readFile(join(installed("electron"), "package.json"), "utf8"),
 );
+// Node resolves the SDK's ESM entry without loading it. Only the isolated
+// utility may import it. Its path-length scope rule depends on this version.
+const claudeSdkName = "@anthropic-ai/claude-agent-sdk";
+const claudeManifest = JSON.parse(
+  await readFile(
+    join(dirname(require.resolve(claudeSdkName)), "package.json"),
+    "utf8",
+  ),
+);
+if (
+  claudeManifest.version !== "0.3.334" ||
+  manifest.dependencies[claudeSdkName] !== claudeManifest.version ||
+  lock.packages[`node_modules/${claudeSdkName}`].version !==
+    claudeManifest.version
+)
+  throw new Error(
+    "Installed Claude SDK differs from the verified catalog release.",
+  );
 const sqliteSource = installed("better-sqlite3");
 const sqliteManifest = JSON.parse(
   await readFile(join(sqliteSource, "package.json"), "utf8"),
@@ -145,6 +163,7 @@ try {
     entryPoints: {
       "main/main": "src/main/main.ts",
       "preload/preload": "src/preload/preload.ts",
+      "catalog/claude-worker": "src/catalog/claude-worker.ts",
       "coordinator/worker": "src/coordinator/worker.ts",
     },
     bundle: true,
@@ -155,7 +174,7 @@ try {
     target: "node24",
     // The worker loads the npm wrapper and selects its separate native
     // binding by absolute path. The other two entry points import neither.
-    external: ["electron", "better-sqlite3"],
+    external: ["electron", "better-sqlite3", claudeSdkName],
     logLevel: "info",
   });
   await buildRenderer({

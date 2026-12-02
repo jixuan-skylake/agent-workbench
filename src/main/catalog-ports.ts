@@ -1,7 +1,7 @@
 /**
  * Mac catalog ports keep the registered directory and native confirmation in
  * main. A trusted source adapter may provide profile identity and page reads.
- * The default build performs no profile lookups or vendor reads.
+ * Opening a catalog performs no profile lookups or vendor reads.
  */
 import type {
   BoundScope,
@@ -14,6 +14,7 @@ import type {
   Source,
 } from "../shared/catalog.js";
 import type { Result } from "../shared/contracts.js";
+import type { ClaudeCatalogClient } from "./claude-catalog-client.js";
 import type { CoordinatorClient } from "./coordinator-client.js";
 import { inspectDirectory, verifyDirectory } from "./directories.js";
 
@@ -21,6 +22,22 @@ export type CatalogSourceAdapter = Pick<
   CatalogPorts,
   "prepareSource" | "verifyScope" | "listPage"
 >;
+
+/** Bind per-document ports to the sole app-lifetime Claude client. The core
+ * supplies its frozen grant and operation signal; a window cannot pick a
+ * profile, alter this adapter or take ownership of another window's utility.
+ */
+export function createClaudeSourceAdapter(
+  client: ClaudeCatalogClient,
+): CatalogSourceAdapter {
+  return {
+    prepareSource: (project, source, signal) =>
+      client.prepareSource(project, source, signal),
+    verifyScope: (scope) => client.verifyScope(scope),
+    listPage: (scope, offset, limit, signal) =>
+      client.getClaudeRootPage(scope, offset, limit, signal),
+  };
+}
 
 export interface CatalogWindow {
   isLive(): boolean;

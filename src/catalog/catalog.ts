@@ -229,7 +229,10 @@ function coverage(
 /** The worker client checks its envelope and byte budget. Copy this small
  * projection after enforcing exact fields, allowed scalars and balanced counts.
  */
-function readSourcePage(input: unknown, limit: number): ScopedPage | undefined {
+export function readSourcePage(
+  input: unknown,
+  limit: number,
+): ScopedPage | undefined {
   try {
     const page = readCatalogFields(input, ["rawCount", "rows", "excluded"]);
     if (!page) return;

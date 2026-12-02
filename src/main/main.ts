@@ -15,6 +15,11 @@ import {
 import { mkdir } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { methods, WorkbenchBridge } from "./bridge.js";
+import {
+  ClaudeCatalogClient,
+  closeCatalogUtilities,
+} from "./claude-catalog-client.js";
+import { createClaudeSourceAdapter } from "./catalog-ports.js";
 import { CoordinatorClient } from "./coordinator-client.js";
 import { DirectoryLeases } from "./directories.js";
 import { loadRendererResources } from "./resources.js";
@@ -35,7 +40,19 @@ const testHidden =
   testUserData !== undefined &&
   process.argv.includes("--workbench-test-hidden");
 let coordinator: CoordinatorClient | undefined;
+// One reader for the full main lifetime. Neither a reload nor closing the last
+// window can retire its unconfirmed-exit barrier or select a new worker.
+const claudeCatalog = new ClaudeCatalogClient((env) =>
+  utilityProcess.fork(join(__dirname, "../catalog/claude-worker.cjs"), [], {
+    cwd: __dirname,
+    env,
+    stdio: "ignore",
+    serviceName: "Agent Workbench local catalog",
+  }),
+);
+let sealCatalog: (() => void) | undefined;
 let shuttingDown = false;
+let closingUtilities = false;
 let shutdownComplete = false;
 
 function configureStorage(): void {
@@ -196,7 +213,14 @@ async function start(): Promise<void> {
     coordinator,
     new DirectoryLeases(),
     publication.entryURL,
+    {
+      sourceAdapter:
+        process.platform === "darwin"
+          ? createClaudeSourceAdapter(claudeCatalog)
+          : undefined,
+    },
   );
+  sealCatalog = () => bridge.stopCatalog();
   coordinator.onUnavailable(() => bridge.stopCatalog());
   for (const method of methods) {
     ipcMain.handle(`workbench:${method}`, (event, ...args: unknown[]) =>
@@ -245,7 +269,6 @@ async function start(): Promise<void> {
   app.once("before-quit", () => {
     // A failed utility shutdown still leaves command admission closed.
     // Retrying Quit may drain that utility, but cannot reopen a workbench.
-    bridge.stopCatalog();
     restoring?.cancel();
     app.removeListener("activate", openWorkbench);
     app.removeListener("second-instance", openWorkbench);
@@ -262,30 +285,31 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform !== "darwin") app.quit();
   });
   app.on("before-quit", (event) => {
-    if (shutdownComplete || !coordinator) {
-      shuttingDown = true;
-      return;
-    }
-    event.preventDefault();
-    if (shuttingDown) return;
+    // Close document/owner admission synchronously before waiting on either
+    // process. Retrying Quit may reclaim the same handle, never reopen the app.
     shuttingDown = true;
-    void coordinator.close().then(({ exitObserved }) => {
-      if (exitObserved) {
-        shutdownComplete = true;
-        app.quit();
-      } else {
-        // Retain the single-instance lock while the old utility may still own
-        // the database. A later Quit only retries cleanup of that same handle.
-        shuttingDown = false;
-        console.warn(
-          "[workbench] SERVICE_UNAVAILABLE utility-exit-unconfirmed",
-        );
-        dialog.showErrorBox(
-          applicationName,
-          "尚未确认本地协调进程已退出。工作台保持停用，请再次退出应用以重试，完整退出后再重新打开。",
-        );
-      }
-    });
+    sealCatalog?.();
+    if (shutdownComplete || !coordinator) return;
+    event.preventDefault();
+    if (closingUtilities) return;
+    closingUtilities = true;
+    void closeCatalogUtilities(coordinator, claudeCatalog).then(
+      ({ exitObserved }) => {
+        closingUtilities = false;
+        if (exitObserved) {
+          shutdownComplete = true;
+          app.quit();
+        } else {
+          console.warn(
+            "[workbench] SERVICE_UNAVAILABLE utility-exit-unconfirmed",
+          );
+          dialog.showErrorBox(
+            applicationName,
+            "尚未确认工作台自有进程均已退出。工作台保持停用，请再次退出应用以重试，完整退出后再重新打开。",
+          );
+        }
+      },
+    );
   });
   void app
     .whenReady()

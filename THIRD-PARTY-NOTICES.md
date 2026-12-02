@@ -37,3 +37,7 @@ Emdash、vibe-kanban、1code、AionUi 的完整提交 SHA、源码链接和许�
 - [Electron 45.5.0](https://github.com/electron/electron/tree/v45.5.0)（MIT）提供桌面运行时。Electron 发布包随附自身及 Chromium 的归属文件，今后分发应用时须保留所选运行时版本的相应许可和第三方通知。
 - [Electron Rebuild](https://github.com/electron/rebuild) 与 [esbuild](https://github.com/evanw/esbuild)（MIT）分别用于隔离重建绑定和打包进程入口。[node-tar](https://github.com/isaacs/node-tar) 8.0.5（Blue Oak Model License 1.0.0）用于构建阶段解包已校验的官方 Electron 头文件。
 - [Playwright](https://github.com/microsoft/playwright)（Apache-2.0）用于 Electron 原生烟测和桌面自动化。[GitHub upload-artifact](https://github.com/actions/upload-artifact/tree/cf430e030ddbb5b0abf93d22962f4752f3646cd9)（MIT）仅上传合成测试证据。锁定的 npm 文件版本和完整性见 [package-lock.json](package-lock.json)，Action 固定提交见 [质量工作流](.github/workflows/repository-quality.yml)。
+
+## Claude Code 根会话目录
+
+源码运行使用 Anthropic 发布的 `@anthropic-ai/claude-agent-sdk` 0.3.334。独立读取进程从 npm 安装目录加载原版 SDK，只调用项目根会话列表。SDK、依赖的平台可选包及其所含原生程序由 Anthropic PBC 保留权利，使用须遵守发行件随附的许可说明与上游法律协议。本项目 Apache-2.0 仅覆盖项目自身源码。本阶段不分发含该软件的预编译安装包。版本、平台依赖及完整性见 [npm 锁文件](package-lock.json)、[官方发行件](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk/v/0.3.334)和[上游适用条款](https://code.claude.com/docs/en/legal-and-compliance)。

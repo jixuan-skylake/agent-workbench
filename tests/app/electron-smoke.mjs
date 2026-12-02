@@ -15,6 +15,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rename,
   rm,
   symlink,
@@ -314,6 +315,173 @@ async function checkRuntimeDiagnostic(page) {
   );
 }
 
+/** Run the released single-page entry on a disposable, empty local profile.
+ * Only the test wrapper observes process metadata, before importing any SDK.
+ * Its three states (startup, candidate, exit) use the original utility handle.
+ * Child/socket observations are samples, not continuous monitoring.
+ */
+async function checkClaudeUtility() {
+  const profile = join(area, "empty-claude-profile");
+  const project = join(area, "empty-claude-project");
+  await mkdir(profile, { mode: 0o700 });
+  await mkdir(project, { mode: 0o700 });
+  const wrapper = join(area, "catalog-smoke.cjs");
+  await writeFile(
+    wrapper,
+    `
+    const keys = Object.keys(process.env);
+    process.parentPort.postMessage({
+      probe: true, pid: process.pid,
+      sentinelPresent: Object.hasOwn(process.env, "WORKBENCH_CATALOG_SMOKE_SENTINEL"),
+      langPresent: Object.hasOwn(process.env, "LANG"),
+      configPresent: Object.hasOwn(process.env, "CLAUDE_CONFIG_DIR"),
+      extraCount: keys.filter(key => key !== "LANG" && key !== "CLAUDE_CONFIG_DIR").length
+    });
+    require(process.argv[2]);
+  `,
+  );
+  const entry = join(root, "dist/catalog/claude-worker.cjs");
+  const id = randomUUID();
+  const observation = await running.evaluate(
+    async ({ utilityProcess }, args) => {
+      const { entry, wrapper, id, profile, project, cwd } = args;
+      const key = "WORKBENCH_CATALOG_SMOKE_SENTINEL";
+      if (Object.hasOwn(process.env, key))
+        throw Error("Test sentinel name is occupied");
+      process.env[key] = "synthetic";
+      const env = { LANG: "C", CLAUDE_CONFIG_DIR: profile };
+      let child;
+      try {
+        child = utilityProcess.fork(wrapper, [entry], {
+          cwd,
+          env,
+          stdio: "ignore",
+        });
+      } finally {
+        delete process.env[key];
+      }
+      const start = Date.now();
+      const samples = [];
+      function sample(stage) {
+        if (process.platform !== "darwin") return;
+        const { spawnSync } = process.getBuiltinModule("node:child_process");
+        const inspect = (command, argv) => {
+          const result = spawnSync(command, argv, {
+            timeout: 1500,
+            encoding: "utf8",
+          });
+          if (result.status !== 0 && result.status !== 1)
+            throw Error("Owned utility sample unavailable");
+          return result.status === 0;
+        };
+        const pid = String(child.pid);
+        samples.push({
+          stage,
+          elapsedMs: Date.now() - start,
+          childObserved: inspect("/usr/bin/pgrep", ["-P", pid]),
+          inetFdObserved: inspect("/usr/sbin/lsof", [
+            "-nP",
+            "-a",
+            "-p",
+            pid,
+            "-i",
+            "-Fp",
+          ]),
+        });
+      }
+      return new Promise((resolve, reject) => {
+        let metadata,
+          candidate,
+          ackSent = false,
+          stopping = false;
+        const fail = () => {
+          if (stopping) return;
+          stopping = true;
+          child.kill();
+          reject(Error("Isolated Claude utility smoke failed"));
+        };
+        const timer = setTimeout(fail, 10000);
+        child.once("error", fail);
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          if (!stopping && metadata && candidate && ackSent && code === 0)
+            resolve({
+              metadata,
+              candidate,
+              ackSent,
+              code,
+              elapsedMs: Date.now() - start,
+              samples,
+            });
+          else
+            reject(
+              Error("Isolated Claude utility exit unconfirmed or abnormal"),
+            );
+        });
+        child.on("message", (frame) => {
+          try {
+            if (!metadata && frame?.probe === true && frame.pid === child.pid) {
+              metadata = frame;
+              sample("startup-after-request-posted");
+              return;
+            }
+            if (
+              !metadata ||
+              candidate ||
+              frame?.id !== id ||
+              frame.ok !== true ||
+              frame.rawCount !== 0 ||
+              frame.excluded !== 0 ||
+              !Array.isArray(frame.rows) ||
+              frame.rows.length !== 0 ||
+              Object.keys(frame).sort().join() !==
+                "excluded,id,ok,rawCount,rows"
+            )
+              return fail();
+            candidate = {
+              rawCount: frame.rawCount,
+              excluded: frame.excluded,
+              rows: [],
+            };
+            sample("after-candidate-before-ack");
+            child.postMessage({ id, finish: true });
+            ackSent = true;
+          } catch {
+            fail();
+          }
+        });
+        // Match production's initial post timing, independently of observing
+        // the wrapper metadata. The parent does not wait for a ready frame.
+        child.postMessage({ id, root: project, offset: 0, limit: 25 });
+      });
+    },
+    {
+      entry,
+      wrapper,
+      id,
+      profile: await realpath(profile),
+      project: await realpath(project),
+      cwd: dirname(entry),
+    },
+  );
+  assert.equal(observation.metadata.sentinelPresent, false);
+  assert.equal(observation.metadata.langPresent, true);
+  assert.equal(observation.metadata.configPresent, true);
+  assert.equal(Number.isSafeInteger(observation.metadata.extraCount), true);
+  assert.deepEqual(await readdir(profile), []);
+  assert.deepEqual(await readdir(project), []);
+  console.log(
+    JSON.stringify({
+      isolatedCatalog: observation,
+      profileEntryCountAfter: 0,
+      projectEntryCountAfter: 0,
+    }),
+  );
+  check(
+    "released Claude worker lists only the synthetic empty profile and exits after its completion ACK",
+  );
+}
+
 /** Exercise v1 compatibility and v2 selection with real hidden windows in an isolated app. */
 async function checkRendererManifest() {
   const appRoot = join(area, "resource-app");
@@ -323,6 +491,7 @@ async function checkRendererManifest() {
   for (const name of [
     "main",
     "coordinator",
+    "catalog",
     "preload",
     "native/electron",
     "renderer",
@@ -332,6 +501,7 @@ async function checkRendererManifest() {
   for (const name of [
     "main/main.cjs",
     "coordinator/worker.cjs",
+    "catalog/claude-worker.cjs",
     "preload/preload.cjs",
     "native/electron/better_sqlite3.node",
   ]) {
@@ -796,7 +966,10 @@ try {
     catalog.opened.value.sources.map(({ source, status }) => [source, status]),
     [
       ["codex", "unavailable"],
-      ["claude-code", "unavailable"],
+      [
+        "claude-code",
+        process.platform === "darwin" ? "ungranted" : "unavailable",
+      ],
       ["deepseek-harness-desktop", "unavailable"],
       ["kimi-work", "unavailable"],
     ],
@@ -971,6 +1144,7 @@ try {
     "actual utility runtime and explicit Electron native binding identified",
   );
 
+  await checkClaudeUtility();
   if (process.platform === "darwin") await checkReopen(created.value.project);
   else await exit();
   await rename(selected, join(area, "moved-project"));
