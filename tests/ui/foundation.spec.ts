@@ -653,36 +653,72 @@ async function foundation() {
     name: "保存连接",
     exact: true,
   });
+  const workspace = missWindow.getByRole("main", { name: "Agent Workbench" });
+  const pendingWrite = missWindow.getByText("正在确认本地操作…", {
+    exact: true,
+  });
+  const storageError = missWindow
+    .getByRole("alert")
+    .and(missWindow.getByText("本地记录暂时无法保存或读取。", { exact: true }));
+  // The previous error stays visible during a retry. Each completion must
+  // show the exact error with no pending write within the same deadline.
+  const settledWithStorageError = workspace.filter({
+    has: storageError,
+    hasNot: pendingWrite,
+  });
+  // Allow the coordinator's 10-second RPC budget plus time to render the reply.
+  const lockResponseTimeout = 12_000;
   await name.fill("重试前");
   const retryJournal = await browserJournal(missWindow);
   const blocking = new Database(join(profile, "workbench.sqlite3"), {
     fileMustExist: true,
   });
+  let attempt = 1;
+  let started = performance.now();
   try {
     blocking.exec("BEGIN IMMEDIATE");
     await save.dblclick();
-    await missWindow.getByText("正在确认本地操作…", { exact: true }).waitFor();
+    await pendingWrite.waitFor();
     assert.equal(await save.isDisabled(), true);
-    await missWindow
-      .getByText("本地记录暂时无法保存或读取。", { exact: true })
-      .waitFor();
+    await settledWithStorageError.waitFor({ timeout: lockResponseTimeout });
     assert.equal(await name.inputValue(), "重试前");
     assert.deepEqual(counts(), unchanged);
     assert.equal(retryJournal.additions.length, 1);
+    attempt = 2;
+    started = performance.now();
     await save.click();
-    await missWindow.getByText("正在确认本地操作…", { exact: true }).waitFor();
-    // The previous error remains visible until this second attempt settles.
-    // Wait for the pending indicator to finish before releasing the SQLite lock.
-    await missWindow
-      .getByText("正在确认本地操作…", { exact: true })
-      .waitFor({ state: "hidden" });
-    await missWindow
-      .getByText("本地记录暂时无法保存或读取。", { exact: true })
-      .waitFor();
+    await pendingWrite.waitFor();
+    await settledWithStorageError.waitFor({ timeout: lockResponseTimeout });
     assert.equal(retryJournal.additions[0], retryJournal.additions[1]);
+    assert.deepEqual(counts(), unchanged);
+  } catch (error) {
+    const state = {
+      attempt,
+      elapsedMs: Math.round(performance.now() - started),
+    };
+    try {
+      // Capture only this synthetic public workspace and share a short
+      // deadline between reading it and writing the diagnostic.
+      const signal = AbortSignal.timeout(1_000);
+      const snapshot = await workspace.ariaSnapshot({ boxes: true, signal });
+      await writeFile(
+        join(evidence, "layout-sqlite-lock-failure.json"),
+        JSON.stringify({ ...state, snapshot }, null, 2) + "\n",
+        { signal },
+      );
+    } catch {
+      console.warn(
+        "Could not capture the SQLite lock failure workspace",
+        state,
+      );
+    }
+    throw error;
   } finally {
-    if (blocking.inTransaction) blocking.exec("ROLLBACK");
-    blocking.close();
+    try {
+      if (blocking.inTransaction) blocking.exec("ROLLBACK");
+    } finally {
+      blocking.close();
+    }
   }
   await name.fill("编辑后");
   await save.click();
