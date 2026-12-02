@@ -24,6 +24,7 @@ import {
   type Page,
 } from "playwright";
 import { runReviewChecks } from "./foundation-review.ts";
+import { runWorkerRecovery } from "./recovery.spec.ts";
 
 const electronPath: string = createRequire(import.meta.url)("electron");
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -186,6 +187,7 @@ const reviewScenarios = [
 const focusReview = reviewScenarios.find(
   (scenario) => scenario === process.argv[2],
 );
+const workerRecovery = process.argv[2] === "worker-recovery";
 const reviewProfile = join(area, "review-profile");
 async function review() {
   const folders: [string, string] = [
@@ -684,7 +686,10 @@ async function sealEvidence(passed: boolean) {
   await writeFile(
     join(evidence, "run.json"),
     JSON.stringify(
-      { scenario: focusReview ?? "all", status: passed ? "passed" : "failed" },
+      {
+        scenario: workerRecovery ? "worker-recovery" : (focusReview ?? "all"),
+        status: passed ? "passed" : "failed",
+      },
       null,
       2,
     ) + "\n",
@@ -704,13 +709,28 @@ async function sealEvidence(passed: boolean) {
 
 let passed = false;
 try {
-  if (process.argv[2] && !focusReview)
+  if (process.argv[2] && !focusReview && !workerRecovery)
     throw new Error(`Unknown UI scenario: ${process.argv[2]}`);
-  if (!focusReview) {
-    await foundation();
-    await close();
+  if (workerRecovery) {
+    await runWorkerRecovery({
+      launch: async () => {
+        const page = await launch();
+        return { page, app: application! };
+      },
+      close,
+      counts,
+      journal: browserJournal,
+      capture: (page) => recordLayout(page, "worker-restart-miss"),
+      profile,
+      pendingKey,
+    });
+  } else {
+    if (!focusReview) {
+      await foundation();
+      await close();
+    }
+    await review();
   }
-  await review();
   passed = true;
 } finally {
   await close();

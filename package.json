@@ -15,7 +15,8 @@
     "test:electron": "node tests/app/electron-smoke.mjs",
     "build": "node scripts/build-app.mjs",
     "start": "electron .",
-    "test:ui": "node tests/ui/foundation.spec.ts"
+    "test:ui": "node tests/ui/foundation.spec.ts",
+    "test:recovery": "node tests/ui/foundation.spec.ts worker-recovery"
   },
   "dependencies": {
     "better-sqlite3": "13.2.0",

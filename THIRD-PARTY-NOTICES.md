@@ -31,3 +31,9 @@ Emdash、vibe-kanban、1code、AionUi 的完整提交 SHA、源码链接和许�
 
 - [React 与 React DOM 19.3.1](https://github.com/facebook/react) 及 React DOM 依赖的 Scheduler 0.28.0 均使用 MIT 许可。构建将三个实际安装包的许可证原文保留在所发布渲染资源的 `licenses/` 下，React 及 Scheduler 源自同一项目。界面仅使用系统可用字体及自身绘制的样式图形。
 - [Vite 8.4.1](https://github.com/vitejs/vite) 负责本地静态构建，`@types/react` 19.3.3、`@types/react-dom` 19.3.0 及其依赖 `csstype` 3.2.4 提供开发时的类型定义，均使用 MIT 许可。解析版本与完整性哈希见 [package-lock.json](package-lock.json)。
+
+## Electron 源码构建与自动化
+
+- [Electron 45.5.0](https://github.com/electron/electron/tree/v45.5.0)（MIT）提供桌面运行时。Electron 发布包随附自身及 Chromium 的归属文件，今后分发应用时须保留所选运行时版本的相应许可和第三方通知。
+- [Electron Rebuild](https://github.com/electron/rebuild) 与 [esbuild](https://github.com/evanw/esbuild)（MIT）分别用于隔离重建绑定和打包进程入口。[node-tar](https://github.com/isaacs/node-tar) 8.0.5（Blue Oak Model License 1.0.0）用于构建阶段解包已校验的官方 Electron 头文件。
+- [Playwright](https://github.com/microsoft/playwright)（Apache-2.0）用于 Electron 原生烟测和桌面自动化。[GitHub upload-artifact](https://github.com/actions/upload-artifact/tree/cf430e030ddbb5b0abf93d22962f4752f3646cd9)（MIT）仅上传合成测试证据。锁定的 npm 文件版本和完整性见 [package-lock.json](package-lock.json)，Action 固定提交见 [质量工作流](.github/workflows/repository-quality.yml)。
