@@ -16,6 +16,8 @@ import type {
 } from "./contracts.js";
 
 export const MAX_MEMBERS = 32;
+const MAX_DISPLAY_NAME = 40;
+const MAX_PROJECT_NAME = 80;
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_DEPTH = 8;
 const providers: readonly Provider[] = [
@@ -217,7 +219,7 @@ const addFields = ["requestId", "projectId", "connectionId", "name", "role"];
 function parseRegister(fields: JsonRecord): RegisterConnection {
   return {
     requestId: uuid(fields.requestId, "requestId"),
-    name: name(fields.name, "name", 80),
+    name: name(fields.name, "name", MAX_DISPLAY_NAME),
     provider: choice(fields.provider, providers, "provider"),
   };
 }
@@ -235,7 +237,7 @@ function parseCreate(fields: JsonRecord): CreateProject {
     const member = object(value, ["connectionId", "name", "role"], prefix);
     return {
       connectionId: uuid(member.connectionId, `${prefix}.connectionId`),
-      name: name(member.name, `${prefix}.name`, 40),
+      name: name(member.name, `${prefix}.name`, MAX_DISPLAY_NAME),
       role: choice(member.role, roles, `${prefix}.role`),
     };
   });
@@ -250,7 +252,7 @@ function parseCreate(fields: JsonRecord): CreateProject {
   }
   return {
     requestId: uuid(fields.requestId, "requestId"),
-    name: name(fields.name, "name", 80),
+    name: name(fields.name, "name", MAX_PROJECT_NAME),
     directoryToken: uuid(fields.directoryToken, "directoryToken"),
     members,
   };
@@ -261,7 +263,7 @@ function parseAdd(fields: JsonRecord): AddMember {
     requestId: uuid(fields.requestId, "requestId"),
     projectId: uuid(fields.projectId, "projectId"),
     connectionId: uuid(fields.connectionId, "connectionId"),
-    name: name(fields.name, "name", 40),
+    name: name(fields.name, "name", MAX_DISPLAY_NAME),
     role: choice(
       fields.role,
       ["implementer", "reviewer", "tester"] as const,

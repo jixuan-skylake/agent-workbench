@@ -45,6 +45,7 @@ import {
   validatePublicCommand,
   validateRegisterConnection,
 } from "../shared/validation.js";
+import { WalValidationError, type WalMainHeader, verifyWal } from "./wal.js";
 
 const SCHEMA_VERSION = 1;
 const APPLICATION_ID = 0x41574231; // AWB1
@@ -111,7 +112,11 @@ const schemaSql = `
 `;
 
 type StartupReason =
-  "schema-newer" | "corrupt" | "unknown-schema" | "open-failed";
+  | "schema-newer"
+  | "corrupt"
+  | "unknown-schema"
+  | "open-failed"
+  | "wal-unverified";
 
 /** Main may translate this safe startup error without serializing the native cause. */
 export class WorkbenchStoreStartupError extends Error {
@@ -123,6 +128,7 @@ export class WorkbenchStoreStartupError extends Error {
         corrupt: "本地记录无法验证，已保留原文件。",
         "unknown-schema": "本地记录格式不受支持，已保留原文件。",
         "open-failed": "本地记录无法打开，请检查可用空间和访问权限。",
+        "wal-unverified": "无法安全验证本地写前日志，已保留原文件供恢复。",
       }[reason],
     );
     this.name = "WorkbenchStoreStartupError";
@@ -192,7 +198,7 @@ function fingerprint(path: string): string | null {
 }
 
 /** Reject unknown headers before SQLite can create or recover source sidecars. */
-function checkHeader(path: string): void {
+function checkHeader(path: string): WalMainHeader {
   const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const header = Buffer.alloc(100);
@@ -206,6 +212,11 @@ function checkHeader(path: string): void {
     const version = header.readUInt32BE(60);
     const app = header.readUInt32BE(68);
     checkMetadata(version, app);
+    const pageSize = header.readUInt16BE(16);
+    return {
+      pageSize: pageSize === 1 ? 65536 : pageSize,
+      walMode: header[18] === 2 && header[19] === 2,
+    };
   } finally {
     closeSync(file);
   }
@@ -290,7 +301,7 @@ function inspectDatabase(
     }
     return file === null ? "absent" : "new";
   }
-  checkHeader(path);
+  const header = checkHeader(path);
 
   const temp = mkdtempSync(join(dirname(path), ".inspect-"));
   try {
@@ -313,6 +324,10 @@ function inspectDatabase(
     ) {
       throw new WorkbenchStoreStartupError("open-failed");
     }
+
+    // SQLite accepts the last valid prefix. Check the entire copied WAL before
+    // SQLite can hide damage and make the old checkpoint appear healthy.
+    if (before[1] !== null) verifyWal(copies[1], header);
 
     const expected = ownedSchema(options);
     const readonly = new Database(copy, {
@@ -403,6 +418,9 @@ function openDatabase(
   } catch (error) {
     db?.close();
     if (error instanceof WorkbenchStoreStartupError) throw error;
+    if (error instanceof WalValidationError) {
+      throw new WorkbenchStoreStartupError(error.reason);
+    }
     const code = errorCode(error);
     if (code === "SQLITE_NOTADB" || code?.startsWith("SQLITE_CORRUPT")) {
       throw new WorkbenchStoreStartupError("corrupt");

@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WorkbenchStore } from "../../src/coordinator/store.js";
+import { validateRegisterConnection } from "../../src/shared/validation.js";
 import type {
   Connection,
   CreateProject,
@@ -165,6 +166,7 @@ describe("SQLite-backed WorkbenchStore", () => {
     const clean = { requestId: randomUUID(), name: "Demo", provider: "codex" };
     const cyclic: { back?: unknown } = {};
     cyclic.back = cyclic;
+    let getterCalls = 0;
     const cases = [
       { ...clean, name: "𠮷".repeat(81) },
       { ...clean, name: "\nDemo" },
@@ -182,10 +184,10 @@ describe("SQLite-backed WorkbenchStore", () => {
       { ...clean, extra: new Uint8Array(2) },
       { ...clean, extra: Infinity },
       { ...clean, extra: cyclic },
-      { ...clean, extra: [[[[[[[[[0]]]]]]]]] },
       {
         ...clean,
         get extra() {
+          getterCalls++;
           throw new Error("must not invoke");
         },
       },
@@ -196,11 +198,18 @@ describe("SQLite-backed WorkbenchStore", () => {
         error: { code: "VALIDATION_ERROR" },
       });
     }
+    expect(getterCalls).toBe(0);
+    expect(
+      store.registerConnection({ ...clean, extra: [[[[[[[[[0]]]]]]]]] }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "VALIDATION_ERROR", message: "请求嵌套过深。" },
+    });
     expect(value(store.listConnections())).toEqual([]);
     expect(
-      value(store.registerConnection({ ...clean, name: "𠮷".repeat(80) })).name
+      value(store.registerConnection({ ...clean, name: "𠮷".repeat(40) })).name
         .length,
-    ).toBe(160);
+    ).toBe(80);
     const create = projectInput();
     expect(
       store.createProject(
@@ -215,6 +224,96 @@ describe("SQLite-backed WorkbenchStore", () => {
       error: { code: "VALIDATION_ERROR", field: "members.0.name" },
     });
   });
+
+  it.each(["汉", "𠮷"])(
+    "enforces forty code points for every %s display name",
+    (character) => {
+      const name = character.repeat(40);
+      const tooLong = character.repeat(41);
+      const registration = {
+        requestId: randomUUID(),
+        name,
+        provider: "codex",
+      } as const;
+      expect(validateRegisterConnection(registration)).toEqual({
+        ok: true,
+        value: registration,
+      });
+      const first = value(store.registerConnection(registration));
+      const globalEvents = value(
+        store.listEvents({ projectId: null, afterSeq: 0 }),
+      );
+      const invalidRegistration = {
+        ...registration,
+        requestId: randomUUID(),
+        name: tooLong,
+      };
+      const validationError = {
+        ok: false,
+        error: { code: "VALIDATION_ERROR", field: "name" },
+      };
+      expect
+        .soft(validateRegisterConnection(invalidRegistration))
+        .toMatchObject(validationError);
+      expect
+        .soft(store.registerConnection(invalidRegistration))
+        .toMatchObject(validationError);
+      expect.soft(value(store.listConnections())).toEqual([first]);
+      expect
+        .soft(value(store.listEvents({ projectId: null, afterSeq: 0 })))
+        .toEqual(globalEvents);
+
+      const input = projectInput(first);
+      const projectName = character.repeat(80);
+      const projectRoot = directory();
+      const initial = value(
+        store.createProject({ ...input, name: projectName }, projectRoot),
+      );
+      expect(initial.project.name).toBe(projectName);
+      const rejectedProject = {
+        ...input,
+        requestId: randomUUID(),
+        name: character.repeat(81),
+      };
+      expect(store.createProject(rejectedProject, directory())).toMatchObject(
+        validationError,
+      );
+      const projectId = initial.project.id;
+      const newConnection = register("new member");
+      const joining = {
+        requestId: randomUUID(),
+        projectId,
+        connectionId: newConnection.id,
+        name: tooLong,
+        role: "tester",
+      };
+      const projectEvents = value(store.listEvents({ projectId, afterSeq: 0 }));
+      expect(store.addMember(joining)).toMatchObject(validationError);
+      expect(value(store.getProject({ projectId }))).toEqual(initial);
+      expect(value(store.listEvents({ projectId, afterSeq: 0 }))).toEqual(
+        projectEvents,
+      );
+
+      const db = new Database(databasePath, { readonly: true });
+      try {
+        const countReceipt = db.prepare(
+          "SELECT count(*) AS count FROM command_receipts WHERE request_id = ?",
+        );
+        expect
+          .soft(countReceipt.get(invalidRegistration.requestId))
+          .toEqual({ count: 0 });
+        expect(countReceipt.get(joining.requestId)).toEqual({ count: 0 });
+        expect(countReceipt.get(rejectedProject.requestId)).toEqual({
+          count: 0,
+        });
+      } finally {
+        db.close();
+      }
+      expect(value(store.addMember({ ...joining, name })).member.name).toBe(
+        name,
+      );
+    },
+  );
 
   it("counts UTF-8 and JSON punctuation at the 64 KiB boundary", () => {
     const input = { requestId: randomUUID(), name: "名", provider: "codex" };
