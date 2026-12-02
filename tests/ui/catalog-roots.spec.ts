@@ -18,16 +18,11 @@ import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BaseWindow, MessageBoxOptions } from "electron";
-import {
-  _electron as electron,
-  type ElectronApplication,
-  type Page,
-} from "playwright";
+import type { ElectronApplication, Page } from "playwright";
 import { isCatalogUuid } from "../../src/shared/catalog.ts";
 import type { CatalogRootMatch } from "../../src/catalog/catalog.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const electronPath: string = createRequire(import.meta.url)("electron");
 const first = {
   expectedUuid: "a1111111-0000-4000-8000-111111111111",
   expectedUpdatedAt: "2026-12-02T06:00:00.000Z",
@@ -37,6 +32,11 @@ const second = {
   expectedUuid: "b2222222-0000-4000-8000-222222222222",
   expectedUpdatedAt: "2026-12-02T07:00:00.000Z",
   expectedArchived: "no",
+} as const;
+const samePrefix = {
+  expectedUuid: "b2222222-0000-4000-8000-222222222223",
+  expectedUpdatedAt: "2026-12-02T08:00:00.000Z",
+  expectedArchived: "yes",
 } as const;
 const miss = { matched: false, count: 0 };
 const hit = { matched: true, count: 1 };
@@ -61,9 +61,7 @@ async function manualSample(): Promise<ManualSample | undefined> {
   if (!config || !isAbsolute(config)) return;
   if (
     Object.hasOwn(process.env, "CLAUDE_CONFIG_DIR") ||
-    Object.hasOwn(process.env, "CLAUDE_CODE_PROJECT_DIR_NAME") ||
-    // Playwright protocol/API debug output can include arguments to evaluate.
-    ["DEBUG", "PWDEBUG"].some((name) => Object.hasOwn(process.env, name))
+    Object.hasOwn(process.env, "CLAUDE_CODE_PROJECT_DIR_NAME")
   )
     return;
   try {
@@ -181,6 +179,7 @@ async function openCatalog(page: Page) {
     more: button("加载更多"),
     revoke: button("撤回读取权限"),
     roots: claude.getByRole("list", { name: "已加载的根会话", exact: true }),
+    filter: claude.getByLabel("筛选已加载记录"),
     pageObserved: (pageNumber: number) =>
       claude.getByText(new RegExp(`已观察 ${pageNumber} 页、`)).waitFor(),
     leave: () =>
@@ -193,11 +192,24 @@ async function projectedRoot(
   view: Awaited<ReturnType<typeof openCatalog>>,
   sample: Sample,
 ) {
-  // The renderer receives only the projected prefix and time. Check they
-  // identify a single displayed row as well as running the main comparison.
+  // A successful main comparison proves the full UUID was published. It
+  // cannot associate it with one of several displayed rows sharing a prefix.
+  // Resolve that ambiguity before observing time, archive state or selection.
+  assert.equal(
+    await view.filter.inputValue(),
+    "all",
+    "Expected all loaded roots.",
+  );
   const prefix = sample.expectedUuid.slice(0, 8).toLowerCase();
   const labels = page.getByText(new RegExp(`^${prefix} · [0-9]+$`));
   const rows = view.roots.getByRole("button").filter({ has: labels });
+  const samePrefixCount = await rows.count();
+  if (samePrefixCount > 1) return null;
+  assert.equal(
+    samePrefixCount,
+    1,
+    "Expected one visible root with this prefix.",
+  );
   const updatedAt = sample.expectedUpdatedAt;
   const matching = rows.filter(
     updatedAt === null
@@ -236,6 +248,7 @@ async function installSyntheticTransport(
     `
     const first = ${JSON.stringify(first)};
     const second = ${JSON.stringify(second)};
+    const samePrefix = ${JSON.stringify(samePrefix)};
     const root = ${JSON.stringify(projectPath)};
     let id;
     process.parentPort.on("message", ({ data }) => {
@@ -245,12 +258,14 @@ async function installSyntheticTransport(
       if (data.root !== root || data.limit !== 25 ||
           (data.offset !== 0 && data.offset !== 25)) process.exit(2);
       id = data.id;
-      const sample = data.offset === 0 ? first : second;
+      const samples = data.offset === 0 ? [first] : [second, samePrefix];
       process.parentPort.postMessage({
-        id, ok: true, rawCount: data.offset === 0 ? 25 : 1,
+        id, ok: true, rawCount: data.offset === 0 ? 25 : 2,
         excluded: data.offset === 0 ? 24 : 0,
-        rows: [{ uuid: sample.expectedUuid, updatedAt: sample.expectedUpdatedAt,
-                 archived: sample.expectedArchived }],
+        rows: samples.map(sample => ({
+          uuid: sample.expectedUuid, updatedAt: sample.expectedUpdatedAt,
+          archived: sample.expectedArchived,
+        })),
       });
     });
     `,
@@ -319,21 +334,47 @@ async function knownRootVisibleAfterGrant(
   }
   assert.deepEqual(found, hit);
   const row = await projectedRoot(page, current, sample);
-  await row.click();
-  assert.equal(await row.getAttribute("aria-pressed"), "true");
+  if (row) {
+    await row.click();
+    assert.equal(await row.getAttribute("aria-pressed"), "true");
+  }
   if (!manual) {
+    assert.ok(row, "The unique-prefix fixture must remain selectable.");
     assert.deepEqual(
       await match(app, current.viewId, "a1111111-0000-4000-8000-111111111112"),
       miss,
     );
     await current.more.click();
     await current.pageObserved(2);
-    await projectedRoot(page, current, second);
-    assert.equal(await current.roots.getByRole("button").count(), 2);
+    assert.equal(await current.roots.getByRole("button").count(), 3);
     assert.deepEqual(await match(app, current.viewId, first.expectedUuid), hit);
     assert.deepEqual(
       await match(app, current.viewId, second.expectedUuid),
       hit,
+    );
+    assert.deepEqual(
+      await match(app, current.viewId, samePrefix.expectedUuid),
+      hit,
+    );
+    // Main matches the second root, but only the other same-prefix row has
+    // the requested time and archive state. Its attributes cannot prove the
+    // second root's properties, and neither colliding row should be selected.
+    const collision = await projectedRoot(page, current, {
+      ...samePrefix,
+      expectedUuid: second.expectedUuid,
+    });
+    assert.equal(
+      collision === null,
+      true,
+      "A different same-prefix row cannot satisfy this root's attributes.",
+    );
+    assert.deepEqual(
+      await current.roots
+        .getByRole("button")
+        .evaluateAll((rows) =>
+          rows.map((row) => row.getAttribute("aria-pressed")),
+        ),
+      ["true", "false", "false"],
     );
   }
   await current.revoke.click();
@@ -378,9 +419,14 @@ async function knownRootVisibleAfterGrant(
   } else {
     await current.leave();
   }
+  return row !== null;
 }
 
 async function verifyMac(manual?: ManualSample) {
+  // Only eligible runs reach this lazy import. The locked Playwright version
+  // can open a diagnostic file at module initialization, before any launch.
+  const { _electron: electron } = await import("playwright");
+  const electronPath: string = createRequire(import.meta.url)("electron");
   const area = await realpath(
     await mkdtemp(join(tmpdir(), "workbench-catalog-roots-")),
   );
@@ -421,11 +467,23 @@ async function verifyMac(manual?: ManualSample) {
     );
     if (!manual) await installSyntheticTransport(app, area, projectPath);
     else console.log("请选择本次已批准的项目目录。");
-    await knownRootVisibleAfterGrant(app, page, projectPath, manual);
+    const verifiedProjection = await knownRootVisibleAfterGrant(
+      app,
+      page,
+      projectPath,
+      manual,
+    );
+    if (!verifiedProjection) {
+      console.log(
+        "原端已知根命中 1，撤权后命中 0。多条根记录共用短 ID，未确认该行时间、归档或选中状态。",
+      );
+      process.exitCode = 1;
+      return;
+    }
     console.log(
       manual
         ? "原端已知根命中 1，核对了短标签和更新时间，撤权后命中 0。新增根、父子关系、运行态未验。"
-        : "PASS knownRootVisibleAfterGrant: synthetic paging, selection, F0 recipient, revoke, reopen and reload",
+        : "PASS knownRootVisibleAfterGrant: synthetic paging, same-prefix ambiguity, selection, F0 recipient, revoke, reopen and reload",
     );
     if (manual)
       console.log(
@@ -441,13 +499,32 @@ async function verifyMac(manual?: ManualSample) {
 }
 
 const mode = process.argv.slice(2);
+const realMode = mode[0] === "--real";
 if (mode.length > 1 || (mode.length === 1 && mode[0] !== "--real")) {
   console.error("用法为 npm run test:catalog:mac，可加 -- --real。");
   process.exitCode = 2;
+} else if (
+  // Presence alone closes the entry. Do not read values or allow the runner
+  // to initialize its log, protocol trace or inspector before eligibility.
+  [
+    "DEBUG_FILE",
+    "DEBUG",
+    "PWDEBUG",
+    "npm_config_pwdebug",
+    "npm_package_config_pwdebug",
+  ].some((name) => Object.hasOwn(process.env, name))
+) {
+  if (realMode) console.log("真实验收未执行。请关闭 Playwright 调试配置。");
+  else {
+    console.error("合成验收未执行。请关闭 Playwright 调试配置。");
+    process.exitCode = 2;
+  }
 } else if (process.platform !== "darwin") {
   console.log("当前平台跳过 Mac 目录测试。真实验收未执行。");
-} else if (mode[0] === "--real") {
-  const manual = process.env.CI ? undefined : await manualSample();
+} else if (realMode) {
+  const manual = Object.hasOwn(process.env, "CI")
+    ? undefined
+    : await manualSample();
   if (!manual) {
     console.log(
       "真实验收未执行。缺少有效的私有对照、当次范围同意或默认来源条件。",

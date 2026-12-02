@@ -39,7 +39,9 @@ macOS 上关闭最后一个窗口后，应用仍在运行。再次执行 `npm st
 
 本机对照要先取得本人对本次项目及 SDK 实际分类范围的明确同意，并确认没有秘密输入或其他采集锁。协调者在私有目录准备权限为 `0600` 的 JSON 文件，字段为 `sdkClassificationApproved`、`projectPath`、`expectedUuid`、`expectedUpdatedAt` 和可选的 `expectedArchived`。前者须为 `true`，目录用获准的绝对路径，UUID 与更新时间从独立的原端记录取得。更新时间使用 UTC ISO 格式，原端明确未知时填 `null`。已知的归档状态可填 `yes`、`no` 或 `unknown`。完整 UUID、路径和样本文件仅留本机私有台账。
 
-在专属终端将 `WORKBENCH_CATALOG_REAL_CONFIG` 指向该私有文件，执行 `npm run test:catalog:mac -- --real`。在可见窗口亲自选择批准的目录，再核对原生授权框并决定是否继续。对照只输出此次单一样本结果。本机样本使用默认 Claude 来源，且需关闭 Playwright 调试日志。缺少当次批准或目标时，命令报告「真实验收未执行」。[Mac 会话目录规格与验收边界](docs/superpowers/specs/2026-12-02-mac-session-catalog.md)
+在专属终端将 `WORKBENCH_CATALOG_REAL_CONFIG` 指向该私有文件，执行 `npm run test:catalog:mac -- --real`。在可见窗口亲自选择批准的目录，再核对原生授权框并决定是否继续。对照只输出此次单一样本结果。如果已加载的多条根记录共用短 ID，只报告完整 UUID 是否命中，本次行的时间、归档或选中状态无法独立确认。
+
+本机样本使用默认 Claude 来源。运行验收前，请移除当前终端中的 Playwright 调试变量 `DEBUG_FILE`、`DEBUG`、`PWDEBUG`、`npm_config_pwdebug` 和 `npm_package_config_pwdebug`。变量即使为空也会阻止验收。缺少当次批准或目标时，命令报告「真实验收未执行」。[Mac 会话目录规格与验收边界](docs/superpowers/specs/2026-12-02-mac-session-catalog.md)
 
 ## 产品方向
 
