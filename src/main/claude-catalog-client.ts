@@ -90,6 +90,9 @@ function candidate(
 }
 
 interface OwnedRead {
+  /** Set only by an operation abort. A timeout, IPC error or Quit must not
+   * be treated as an ordinary page replacement. */
+  cancelledExit?: Promise<{ exitObserved: boolean }>;
   stop(reason: CatalogFailureReason): void;
   retryClose(): Promise<{ exitObserved: boolean }>;
 }
@@ -116,13 +119,26 @@ export class ClaudeCatalogClient {
     )
       return null;
     const identity = await inspectDirectory(join(this.home(), ".claude"));
-    return identity
-      ? {
-          configRoot: identity.canonicalPath,
-          device: identity.device,
-          inode: identity.inode,
-        }
-      : null;
+    if (!identity) return null;
+    // SDK 0.3.334 normalizes its explicit config root to NFC. The first
+    // inspection already stat/access-checked the original canonical spelling.
+    // If the SDK changes it, prove the effective spelling reaches the same
+    // readable/searchable directory before trusting the original binding.
+    const sdkRoot = identity.canonicalPath.normalize("NFC");
+    if (sdkRoot !== identity.canonicalPath) {
+      const effective = await inspectDirectory(sdkRoot);
+      if (
+        !effective ||
+        effective.device !== identity.device ||
+        effective.inode !== identity.inode
+      )
+        return null;
+    }
+    return {
+      configRoot: identity.canonicalPath,
+      device: identity.device,
+      inode: identity.inode,
+    };
   }
 
   async prepareSource(
@@ -185,8 +201,18 @@ export class ClaudeCatalogClient {
     signal: AbortSignal,
   ): R<ScopedPage> {
     if (!allowedClaudePage(offset, limit)) return failure("invalid-response");
-    if (signal.aborted || this.#closed || this.#active)
-      return failure("transport-lost");
+    if (signal.aborted || this.#closed) return failure("transport-lost");
+    const prior = this.#active;
+    if (prior) {
+      // The utility is app-wide. A current read may share an aborted child's
+      // bounded exit wait, even across grants. It inherits no data or authority:
+      // Catalog aborts its signal on grant/view changes, and we verify its own
+      // binding below. Never kill a healthy child or restart an expired wait.
+      if (!prior.cancelledExit) return failure("transport-lost");
+      const { exitObserved } = await prior.cancelledExit;
+      if (!exitObserved || signal.aborted || this.#closed || this.#active)
+        return failure("transport-lost");
+    }
     const reason = await this.verifyScope(scope);
     if (reason) return failure(reason);
     // Recheck after filesystem I/O. Two documents can simultaneously pass the
@@ -254,9 +280,14 @@ export class ClaudeCatalogClient {
       signal.removeEventListener("abort", abort);
       // Stop publication before kill: Electron may report even a killed child
       // as exit=0. A bounded failure leaves the active handle in place.
-      void retryClose().then(() => reply.resolve(failure(reason)));
+      const closing = retryClose();
+      void closing.then(() => reply.resolve(failure(reason)));
+      return closing;
     };
-    const abort = () => stop("transport-lost");
+    const abort = () => {
+      const closing = stop("transport-lost");
+      if (closing) owned.cancelledExit = closing;
+    };
     const deadline = setTimeout(() => stop("timeout"), timeoutMs);
     let ackDeadline: NodeJS.Timeout | undefined;
     const owned: OwnedRead = { stop, retryClose };

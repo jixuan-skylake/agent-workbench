@@ -2,7 +2,7 @@
  * controllable exit events. No test grants access to the user's home profile.
  */
 import { EventEmitter } from "node:events";
-import { mkdtemp, mkdir, rename, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rename, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -16,7 +16,8 @@ import {
   DirectoryLeases,
   inspectDirectory,
 } from "../../src/main/directories.js";
-import type { BoundScope } from "../../src/catalog/catalog.js";
+import * as directoryMetadata from "../../src/main/directories.js";
+import { Catalog, type BoundScope } from "../../src/catalog/catalog.js";
 
 const areas: string[] = [];
 afterEach(async () => {
@@ -24,6 +25,7 @@ afterEach(async () => {
     areas.splice(0).map((path) => rm(path, { recursive: true, force: true })),
   );
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 class Child extends EventEmitter {
   readonly posted: unknown[] = [];
@@ -45,7 +47,7 @@ class Child extends EventEmitter {
     });
   }
 }
-async function setup(environment: object = {}) {
+async function setup(environment: object = {}, profileSuffix = "") {
   const home = await mkdtemp(join(tmpdir(), "aw-catalog-unit-"));
   areas.push(home);
   const profile = join(home, ".claude");
@@ -58,7 +60,7 @@ async function setup(environment: object = {}) {
     allowedRead: "default-profile-project-roots",
     directoryIdentity,
     sourceInstance: {
-      configRoot: identity.canonicalPath,
+      configRoot: identity.canonicalPath + profileSuffix,
       device: identity.device,
       inode: identity.inode,
     },
@@ -376,3 +378,367 @@ it("native consent, capture lock, revoke/regrant and dropOwner share the app exi
   });
   bridge.removeWindow(second.sender);
 });
+
+/** Model only the directory metadata for two Unicode spellings. Keeping the
+ * selected default path distinct also verifies that SDK normalization starts
+ * at the resolved config root, as passed in the child's environment. */
+async function profileSpellings() {
+  const f = await setup({}, "-e\u0301");
+  const metadata = (await inspectDirectory(f.profile))!;
+  const original = {
+    ...metadata,
+    canonicalPath: f.scope.sourceInstance.configRoot,
+  };
+  const normalized = original.canonicalPath.normalize("NFC");
+  let effective: typeof original | null = {
+    ...original,
+    canonicalPath: normalized,
+  };
+  vi.spyOn(directoryMetadata, "inspectDirectory").mockImplementation(
+    async (path) => {
+      if (path === f.profile) return original;
+      if (path === normalized) return effective;
+      throw Error("unexpected metadata lookup");
+    },
+  );
+  return {
+    ...f,
+    setEffective: (value: typeof original | null) => {
+      effective = value;
+    },
+    original,
+    prepare: () =>
+      f.client.prepareSource(f.scope, "claude-code", f.controller.signal),
+  };
+}
+
+it.each(["absent", "different inode", "different device"])(
+  "refuses an unproven SDK profile before confirmation and fork (%s)",
+  async (scenario) => {
+    const f = await profileSpellings();
+    f.setEffective(
+      scenario === "absent"
+        ? null
+        : {
+            ...f.original,
+            ...(scenario === "different inode"
+              ? { inode: "-2" }
+              : { device: "-2" }),
+          },
+    );
+    expect(await f.prepare()).toMatchObject({
+      value: { available: false, reason: "scope-unverified" },
+    });
+    expect(await f.read()).toMatchObject({
+      error: { reason: "scope-unverified" },
+    });
+    expect(f.fork).not.toHaveBeenCalled();
+  },
+);
+
+it("rechecks equivalent SDK metadata after consent and on completion", async () => {
+  const f = await profileSpellings();
+  expect(await f.prepare()).toMatchObject({
+    value: { available: true, sourceInstance: f.scope.sourceInstance },
+  });
+  const { child, page } = await f.nextChild();
+  expect(f.fork).toHaveBeenCalledWith({
+    LANG: "C",
+    CLAUDE_CONFIG_DIR: f.original.canonicalPath,
+  });
+  child.candidate();
+  f.setEffective(null);
+  child.emit("exit", 0);
+  expect(await page).toMatchObject({ error: { reason: "scope-unverified" } });
+  expect(await f.read()).toMatchObject({
+    error: { reason: "scope-unverified" },
+  });
+  expect(f.fork).toHaveBeenCalledTimes(1);
+});
+
+it("accepts an actual disposable Unicode profile reached by the default symlink", async () => {
+  const f = await setup();
+  const target = f.profile + "-e\u0301";
+  await rename(f.profile, target);
+  await symlink(target, f.profile);
+  // macOS normally resolves both spellings to this directory. On a
+  // normalization-sensitive volume explicitly alias the private NFC name.
+  if (!(await inspectDirectory(target.normalize("NFC"))))
+    await symlink(target, target.normalize("NFC"));
+  const identity = (await inspectDirectory(f.profile))!;
+  const scope = {
+    ...f.scope,
+    sourceInstance: {
+      configRoot: identity.canonicalPath,
+      device: identity.device,
+      inode: identity.inode,
+    },
+  };
+  expect(
+    await f.client.prepareSource(scope, "claude-code", f.controller.signal),
+  ).toMatchObject({
+    value: { available: true, sourceInstance: scope.sourceInstance },
+  });
+  expect(await f.client.verifyScope(scope)).toBeNull();
+});
+
+/** Drive the same grant and operation generations as the public refresh button.
+ * The controllable child stays alive after kill until the test emits exit. */
+async function replacingNext() {
+  const f = await setup();
+  const adapter = createClaudeSourceAdapter(f.client);
+  const replacing = Promise.withResolvers<void>();
+  const fourthRead = Promise.withResolvers<void>();
+  let reads = 0;
+  const catalog = new Catalog(
+    {
+      describeProject: async () => ({ ok: true, value: f.scope }),
+      ...adapter,
+      listPage: (...args) => {
+        reads++;
+        if (reads === 3) replacing.resolve();
+        if (reads === 4) fourthRead.resolve();
+        return adapter.listPage(...args);
+      },
+      confirmRead: async () => "approved",
+      invalidate() {},
+    },
+    { pageSize: 1 },
+  );
+  const owner = Symbol();
+  const opened = await catalog.open(owner, 1, f.scope.projectId);
+  if (!opened.ok) throw Error("synthetic open failed");
+  const target = { viewId: opened.value.viewId, source: "claude-code" };
+  expect(await catalog.grant(owner, target)).toMatchObject({
+    value: { granted: true },
+  });
+  const refresh = () => catalog.read(owner, { ...target, mode: "refresh" });
+  const first = refresh();
+  await vi.waitFor(() => expect(f.children).toHaveLength(1));
+  f.children[0].candidate({ rawCount: 1, excluded: 1 });
+  f.children[0].emit("exit", 0);
+  const firstPage = await first;
+  if (!firstPage.ok || !firstPage.value.continuation)
+    throw Error("missing continuation");
+  const next = catalog.read(owner, {
+    ...target,
+    mode: "next",
+    continuation: firstPage.value.continuation,
+  });
+  await vi.waitFor(() => expect(f.children).toHaveLength(2));
+  const old = f.children[1];
+  old.candidate({ rawCount: 1, excluded: 1 });
+  const latest = refresh();
+  await replacing.promise;
+  expect(old.kill).toHaveBeenCalledTimes(1);
+  expect(f.children).toHaveLength(2);
+  return {
+    ...f,
+    catalog,
+    owner,
+    target,
+    refresh,
+    next,
+    old,
+    latest,
+    fourthRead,
+  };
+}
+
+it("refresh waits for the superseded next page to exit and keeps its grant", async () => {
+  const f = await replacingNext();
+  f.old.emit("exit", 0);
+  await vi.waitFor(() => expect(f.children).toHaveLength(3));
+  expect(f.children[2].posted[0]).toMatchObject({ offset: 0, limit: 1 });
+  f.children[2].candidate();
+  f.children[2].emit("exit", 0);
+  expect(await f.latest).toMatchObject({
+    value: {
+      state: { status: "partial" },
+      rows: [],
+      coverage: { pageRawCount: 0 },
+    },
+  });
+  expect(await f.next).toMatchObject({
+    ok: false,
+    error: { code: "CONFLICT" },
+  });
+  const retry = f.refresh();
+  await vi.waitFor(() => expect(f.children).toHaveLength(4));
+  f.children[3].candidate();
+  f.children[3].emit("exit", 0);
+  expect(await retry).toMatchObject({
+    value: { state: { status: "partial" } },
+  });
+});
+
+it.each([
+  "revoke",
+  "leave",
+  "owner",
+  "lock",
+  "quit",
+  "scope replaced",
+  "no exit",
+])(
+  "a refresh awaiting the cancelled page stays closed on %s",
+  async (scenario) => {
+    const f = await replacingNext();
+    let quitting;
+    switch (scenario) {
+      case "revoke":
+        await f.catalog.revoke(f.owner, f.target);
+        break;
+      case "leave":
+        await f.catalog.close(f.owner, 2);
+        break;
+      case "owner":
+        f.catalog.dropOwner(f.owner);
+        break;
+      case "lock":
+        f.catalog.invalidateSource(f.owner, "claude-code", "capture-locked");
+        break;
+      case "quit":
+        quitting = f.client.close();
+        break;
+      case "scope replaced":
+        await rename(f.profile, f.profile + "-old");
+        await mkdir(f.profile);
+        break;
+    }
+    if (scenario !== "no exit") f.old.emit("exit", 0);
+    const result = await f.latest;
+    if (scenario === "scope replaced") {
+      expect(result).toMatchObject({
+        value: {
+          state: { status: "unavailable", reason: "scope-unverified" },
+          rows: [],
+        },
+      });
+    } else if (scenario === "no exit" || scenario === "quit") {
+      expect(result).toMatchObject({
+        value: { state: { status: "interrupted" }, rows: [] },
+      });
+    } else {
+      expect(result).toMatchObject({ ok: false, error: { code: "FORBIDDEN" } });
+    }
+    if (scenario === "no exit") f.old.emit("exit", 0);
+    if (quitting) expect(await quitting).toEqual({ exitObserved: true });
+    expect((await f.next).ok).toBe(false);
+    expect(f.fork).toHaveBeenCalledTimes(2);
+    expect(f.old.kill).toHaveBeenCalledTimes(1);
+  },
+);
+
+/** A stopped utility is global, but the admissible request belongs to its own
+ * live grant. Only that request's signal and metadata authorize its new fork. */
+it.each(["regrant", "new owner", "new grant revoked"])(
+  "independently authorized %s can await an already cancelled child",
+  async (scenario) => {
+    const f = await replacingNext();
+    await f.catalog.revoke(f.owner, f.target);
+    let owner = f.owner;
+    let target = f.target;
+    if (scenario === "new owner") {
+      f.catalog.dropOwner(owner);
+      owner = Symbol();
+      const opened = await f.catalog.open(owner, 1, f.scope.projectId);
+      if (!opened.ok) throw Error("second document unavailable");
+      target = { ...target, viewId: opened.value.viewId };
+    }
+    expect(await f.catalog.grant(owner, target)).toMatchObject({
+      value: { granted: true },
+    });
+    const fresh = f.catalog.read(owner, { ...target, mode: "refresh" });
+    await f.fourthRead.promise;
+    expect(f.fork).toHaveBeenCalledTimes(2);
+    if (scenario === "new grant revoked") await f.catalog.revoke(owner, target);
+    f.old.emit("exit", 0);
+    expect(await f.next).toMatchObject({ error: { code: "FORBIDDEN" } });
+    expect(await f.latest).toMatchObject({ error: { code: "FORBIDDEN" } });
+    if (scenario === "new grant revoked") {
+      expect(await fresh).toMatchObject({ error: { code: "FORBIDDEN" } });
+      expect(f.fork).toHaveBeenCalledTimes(2);
+    } else {
+      await vi.waitFor(() => expect(f.children).toHaveLength(3));
+      expect(f.children[2].posted[0]).toMatchObject({ offset: 0 });
+      f.children[2].candidate();
+      f.children[2].emit("exit", 0);
+      expect(await fresh).toMatchObject({
+        value: { state: { status: "partial" }, rows: [] },
+      });
+    }
+    expect(f.old.kill).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("a real IPC fault cannot be joined as a cancellation", async () => {
+  const f = await setup();
+  const { child, page } = await f.nextChild();
+  child.emit("error");
+  const another = await f.read();
+  expect(another).toMatchObject({ error: { reason: "transport-lost" } });
+  expect(f.fork).toHaveBeenCalledTimes(1);
+  child.emit("exit", 0);
+  expect(await page).toMatchObject({ error: { reason: "transport-lost" } });
+});
+
+it.each(["during confirmation", "after a published page"])(
+  "SDK identity loss %s leaves zero fresh forks and no publishable roots",
+  async (stage) => {
+    const f = await profileSpellings();
+    const catalog = new Catalog({
+      describeProject: async () => ({ ok: true, value: f.scope }),
+      ...createClaudeSourceAdapter(f.client),
+      confirmRead: async () => {
+        if (stage === "during confirmation") f.setEffective(null);
+        return "approved";
+      },
+      invalidate() {},
+    });
+    const owner = Symbol();
+    const opened = await catalog.open(owner, 1, f.scope.projectId);
+    if (!opened.ok) throw Error("no synthetic view");
+    const target = { viewId: opened.value.viewId, source: "claude-code" };
+    const grant = await catalog.grant(owner, target);
+    if (stage === "during confirmation") {
+      expect(grant).toMatchObject({
+        value: { granted: false, state: { reason: "scope-unverified" } },
+      });
+      expect(f.fork).not.toHaveBeenCalled();
+    } else {
+      expect(grant).toMatchObject({ value: { granted: true } });
+      const refresh = () => catalog.read(owner, { ...target, mode: "refresh" });
+      const first = refresh();
+      await vi.waitFor(() => expect(f.children).toHaveLength(1));
+      f.children[0].candidate({
+        rawCount: 1,
+        rows: [
+          { uuid: f.scope.projectId, updatedAt: null, archived: "unknown" },
+        ],
+      });
+      f.children[0].emit("exit", 0);
+      const page = await first;
+      if (!page.ok) throw Error("no synthetic page");
+      expect(page.value.rows).toHaveLength(1);
+      f.setEffective(null);
+      expect(await refresh()).toMatchObject({
+        value: {
+          state: { reason: "scope-unverified" },
+          rows: [],
+          continuation: null,
+        },
+      });
+      expect(await refresh()).toMatchObject({ error: { code: "FORBIDDEN" } });
+      expect(f.fork).toHaveBeenCalledTimes(1);
+    }
+    expect(
+      catalog.matchPublishedRoot(
+        owner,
+        target.viewId,
+        target.source,
+        f.scope.projectId,
+      ),
+    ).toEqual({ matched: false, count: 0 });
+  },
+);

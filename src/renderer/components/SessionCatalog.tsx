@@ -216,7 +216,8 @@ const reasons: Record<NonNullable<SourceState["reason"]>, string> = {
   "changed-while-paging": "分页中出现了重复项，列表可能已变动",
   budget: "已达到本次查询上限",
   timeout: "读取超时，已清除本次观察",
-  "transport-lost": "来源连接中断，已清除本次观察",
+  "transport-lost":
+    "来源连接中断，已清除本次观察。请重新允许读取。若仍中断，请完整退出工作台后重试。",
   "invalid-response": "来源响应无法验证，已清除本次观察",
   "auth-required": "来源需要认证",
   quota: "来源额度受限",
