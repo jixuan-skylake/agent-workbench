@@ -7,12 +7,14 @@ never altered. Minimal PNG/PDF bytes test metadata integrity, not visual fidelit
 
 import hashlib
 import json
+import os
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "check_repository.py"
 EXPORTS = Path("design/exports/v0.1")
@@ -43,6 +45,7 @@ class RepositoryGateTests(unittest.TestCase):
             capture_output=True,
             text=True,
             check=True,
+            env=git_test_env(),
         )
 
     def write(self, name, content):
@@ -73,18 +76,25 @@ class RepositoryGateTests(unittest.TestCase):
             "".join(f"{item['sha256']}  {Path(item['path']).name}\n" for item in assets),
         )
 
-    def run_gate(self):
+    def run_gate(self, *, stage_updates=True, extra_env=None):
+        """Stage fixture edits; intentionally untracked targets stay outside the index."""
+        if stage_updates:
+            self.git("add", "--update")
         return subprocess.run(
             [sys.executable, "-B", str(SCRIPT), "--root", str(self.root)],
             capture_output=True,
             text=True,
             timeout=15,
+            env={**os.environ, **(extra_env or {})},
         )
 
     def assert_blocked(self, category):
         result = self.run_gate()
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn(category, result.stdout + result.stderr)
+        self.assertTrue(
+            any(line.startswith(category + ": ") for line in result.stdout.splitlines()),
+            result.stdout + result.stderr,
+        )
 
     def test_valid_repository_passes(self):
         result = self.run_gate()
@@ -170,9 +180,17 @@ class RepositoryGateTests(unittest.TestCase):
         self.assert_blocked("manifest")
 
     def test_manifest_cannot_read_outside_export_directory(self):
-        path = self.root / EXPORTS / "VALIDATION.json"
-        path.write_text(json.dumps({"assets": [{"path": "../../outside.pdf"}]}))
-        self.assert_blocked("manifest")
+        data = b"%PDF-1.4\ncomplete out-of-scope synthetic fixture\n"
+        self.write("design/other.pdf", data)
+        self.git("add", "design/other.pdf")
+        asset = {
+            "path": "design/other.pdf",
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+        }
+        self.write(EXPORTS / "VALIDATION.json", json.dumps({"assets": [asset]}))
+        self.write(EXPORTS / "SHA256SUMS.txt", asset["sha256"] + "  other.pdf\n")
+        self.assert_blocked("asset-scope")
 
     def test_malformed_manifest_reports_failure_without_traceback(self):
         self.write(EXPORTS / "VALIDATION.json", "{not json")
@@ -192,6 +210,146 @@ class RepositoryGateTests(unittest.TestCase):
     def test_missing_license_is_blocked(self):
         (self.root / "LICENSE").unlink()
         self.assert_blocked("required")
+
+    def test_root_directory_link_passes(self):
+        self.write("README.md", "[根目录](.) [同目录](./)\n")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_untracked_file_symlink_cannot_satisfy_link(self):
+        (self.root / "alias.md").symlink_to(self.root / "AGENTS.md")
+        self.write("README.md", "[未提交别名](alias.md)\n")
+        self.assert_blocked("link")
+
+    def test_untracked_directory_symlink_cannot_satisfy_link(self):
+        self.write("docs/target.md", "# Synthetic tracked target\n")
+        self.git("add", "docs")
+        (self.root / "shortcut").symlink_to(self.root / "docs", target_is_directory=True)
+        self.write("README.md", "[未提交目录](shortcut/target.md)\n")
+        self.assert_blocked("link")
+
+    def test_sqlite_sidecars_and_env_directory_are_blocked(self):
+        names = (
+            "state.sqlite3-wal",
+            "state.sqlite3-shm",
+            "state.db-journal",
+            "state.sqlite-journal",
+            ".env/config.json",
+            ".ENV",
+            "STATE.ENV",
+            ".Local/state.json",
+            "id_ed25519",
+            "id_rsa",
+            "certificate.p12",
+            "certificate.pfx",
+        )
+        for name in names:
+            with self.subTest(name=name):
+                self.write(name, "Synthetic empty-of-secrets fixture\n")
+                self.git("add", "-f", name)
+                try:
+                    self.assert_blocked("policy")
+                finally:
+                    self.git("rm", "-f", name)
+
+    def test_public_ssh_key_filename_is_allowed(self):
+        self.write("id_ed25519.pub", "synthetic-public-key-example\n")
+        self.git("add", "id_ed25519.pub")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_index_symlink_mode_is_blocked_even_with_regular_working_file(self):
+        self.write("alias.md", "README.md")
+        object_id = self.git("hash-object", "-w", "alias.md").stdout.strip()
+        self.git("update-index", "--add", "--cacheinfo", f"120000,{object_id},alias.md")
+        result = self.run_gate(stage_updates=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(any(line.startswith("path: ") for line in result.stdout.splitlines()))
+
+    def test_staged_bad_document_cannot_be_masked_by_unstaged_fix(self):
+        self.write("README.md", "[坏链接](missing.md)\n")
+        self.git("add", "README.md")
+        self.write("README.md", "# Unstaged repaired document\n")
+        result = self.run_gate(stage_updates=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unstaged_bad_document_does_not_change_staged_view(self):
+        self.write("README.md", "[尚未提交的坏链接](missing.md)\n")
+        result = self.run_gate(stage_updates=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_ignored_finder_metadata_does_not_break_export_set(self):
+        self.write(".gitignore", ".DS_Store\n")
+        self.git("add", ".gitignore")
+        self.write(EXPORTS / ".DS_Store", b"synthetic finder metadata")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_nested_list_and_badge_outer_links_are_checked(self):
+        self.write(
+            "README.md",
+            "1. 项目\n    - [嵌套缺失](missing.md)\n"
+            "[![图](design/exports/v0.1/preview.png)](also-missing.md)\n",
+        )
+        self.assert_blocked("link")
+
+    def test_parenthesized_filename_and_reference_links_are_supported(self):
+        self.write("docs/a(b).md", "# Synthetic document\n")
+        self.git("add", "docs")
+        self.write("README.md", "[合法](docs/a(b).md) [引用][ref]\n\n[ref]: docs/a(b).md\n")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_reference_missing_target_is_blocked(self):
+        self.write("README.md", "[引用][missing]\n\n[missing]: unavailable.md\n")
+        self.assert_blocked("link")
+
+    def test_git_environment_cannot_redirect_checker_or_fixture_index(self):
+        """An expendable sentinel index detects redirection without real user data."""
+        with tempfile.TemporaryDirectory(prefix="workbench-git-sentinel-") as folder:
+            sentinel = Path(folder)
+            subprocess.run(
+                ["git", "init", "--quiet", str(sentinel)], check=True, env=git_test_env()
+            )
+            (sentinel / "sentinel.txt").write_text("synthetic sentinel\n")
+            subprocess.run(["git", "-C", str(sentinel), "add", "."], check=True, env=git_test_env())
+            index = sentinel / ".git/index"
+            before = index.read_bytes()
+            poisoned = {
+                "GIT_DIR": str(sentinel / ".git"),
+                "GIT_WORK_TREE": str(sentinel),
+                "GIT_INDEX_FILE": str(index),
+                "GIT_COMMON_DIR": str(sentinel / ".git"),
+            }
+            result = self.run_gate(extra_env=poisoned)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with patch.dict(os.environ, poisoned):
+                nested = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-m",
+                        "unittest",
+                        "discover",
+                        "-s",
+                        "tests/repository",
+                        "-k",
+                        "test_valid_repository_passes",
+                    ],
+                    cwd=SCRIPT.parent.parent,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+            self.assertEqual(nested.returncode, 0, nested.stdout + nested.stderr)
+            self.assertEqual(index.read_bytes(), before)
+
+
+def git_test_env():
+    """Bound synthetic Git commands to their fixture, independent of caller hooks."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return env
 
 
 if __name__ == "__main__":

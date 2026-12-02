@@ -19,4 +19,4 @@ Emdash、vibe-kanban、1code、AionUi 的完整提交 SHA、源码链接和许�
 
 ## 开发与 CI 工具
 
-基础质量检查使用 [Ruff](https://github.com/astral-sh/ruff)（MIT）与 GitHub 官方 [checkout](https://github.com/actions/checkout)、[setup-python](https://github.com/actions/setup-python) Action（MIT）。它们作为开发/托管 CI 工具运行，版本或完整提交 SHA 与工具发行文件哈希在仓库配置中固定；当前不将这些工具打包进产品或复制其源码。应用依赖和分发清单需在实际采用时另行登记。
+基础质量检查使用 [Ruff](https://github.com/astral-sh/ruff)、[markdown-it-py](https://github.com/executablebooks/markdown-it-py)、[mdurl](https://github.com/executablebooks/mdurl) 与 GitHub 官方 [checkout](https://github.com/actions/checkout)、[setup-python](https://github.com/actions/setup-python) Action，均为 MIT 许可的开发/CI 工具。版本或完整提交 SHA 与发行文件哈希在配置中固定；当前不将工具打包进产品或复制其源码。应用依赖和分发清单需在实际采用时另行登记。

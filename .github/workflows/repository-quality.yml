@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: repository-quality-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   repository-quality:
@@ -35,7 +35,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install pinned CI tools
-        run: python -m pip install --require-hashes -r requirements-ci.txt
+        run: python -m pip install --only-binary=:all: --require-hashes -r requirements-ci.txt
       - name: Lint checker and tests
         run: python -m ruff check scripts tests
       - name: Check Python formatting

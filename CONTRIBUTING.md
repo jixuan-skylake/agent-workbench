@@ -18,15 +18,16 @@
 
 ```bash
 python3.13 -m venv .venv
-.venv/bin/python -m pip install --require-hashes -r requirements-ci.txt
+.venv/bin/python -m pip install --only-binary=:all: --require-hashes -r requirements-ci.txt
 .venv/bin/python -m ruff check scripts tests
 .venv/bin/python -m ruff format --check scripts tests
 .venv/bin/python -B -m unittest discover -s tests/repository -v
 .venv/bin/python -B scripts/check_repository.py
 git diff --check
+git diff --cached --check
 ```
 
-检查器以 Git 索引确定将交付的文件集合。新增文档、链接目标、脚本或资产后，先用 `git add` 把拟交付文件纳入索引，再运行仓库检查；不必先提交。不要为了让链接通过而提交运行数据或秘密。
+检查器以 Git 索引确定文件集合及内容，读取暂存区 blob，不使用尚未暂存的修改来替代待提交版本。新增或修改文档、链接目标、脚本或资产后，先用 `git add` 把拟交付版本纳入索引，再运行仓库检查；不必先提交。不要为了让链接通过而提交运行数据或秘密。检查器及测试隔离调用者的 Git 环境变量，避免重定向到其它索引。
 
 ## 当前 CI 做什么
 
@@ -34,9 +35,9 @@ git diff --check
 
 - Ruff 格式检查与静态检查，覆盖检查脚本和测试。
 - 使用真实临时 Git 仓库验证检查器的正常/失败行为。
-- 拦截被跟踪的运行状态、数据库、ENV 与私钥路径；不读取这些文件正文。`.env.example` 仅作为无秘密模板例外。
-- 检查已跟踪 Markdown 的行内相对链接，目标须在仓库内部且随 Git 交付；忽略代码示例、外链和锚点。本轮不检查引用式链接、HTML 链接、锚点存在性或外部网站可达性。
-- 比较 v0.1 导出目录完整集合、清单、SHA、大小与 PNG 头尺寸。只有 PNG/PDF 导出会被打开，不读取 `.pen` 原始内容。哈希一致不替代视觉审查，也不验证 PDF 页面渲染。
+- 按文件名规则拦截运行目录、数据库及其 WAL/SHM/journal、ENV 路径、常见 SSH 私钥及 pem/key/p12/pfx 文件；目录和名称按大小写不敏感规则比较，不读取这些文件正文。`.env.example` 是无秘密模板例外，`.pub` 公钥文件不按私钥名拦截。这不是完整秘密扫描。
+- 用 CommonMark 解析器检查已暂存 Markdown 的行内及引用式相对链接，包括嵌套列表和徽章外层链接。目标须在仓库内部且随 Git 交付，不能借未提交的 symlink 别名满足。忽略代码示例、HTML 链接、外链和锚点；不验证锚点存在性或外部网站可达性。
+- 比较 v0.1 导出目录暂存集合、清单、SHA、大小与 PNG 头尺寸，额外未忽略的本地导出也会被拦截，被忽略的 Finder 元数据不参与。只读取暂存区 PNG/PDF 导出，不读取 `.pen` 内容。哈希一致不替代视觉审查，也不验证 PDF 页面渲染。
 - 检查本次提交的空白错误。
 
 工作流只有 `contents: read`，Action 固定完整提交 SHA，工具发行文件固定哈希；不使用账号秘密，不自动调用任何模型或花费模型余额。测试中只使用自建合成样本。
