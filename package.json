@@ -16,6 +16,7 @@
     "build": "node scripts/build-app.mjs",
     "start": "electron .",
     "test:ui": "node tests/ui/foundation.spec.ts",
+    "test:catalog:mac": "node tests/ui/catalog-roots.spec.ts",
     "test:recovery": "node tests/ui/foundation.spec.ts worker-recovery"
   },
   "dependencies": {

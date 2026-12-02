@@ -147,6 +147,26 @@ function createWindow(bridge: WorkbenchBridge, entryURL: string): void {
     },
   });
   lockWindow(window, bridge);
+  if (testUserData !== undefined && isAbsolute(testUserData)) {
+    // testUserData is parsed only for unpackaged NODE_ENV=test launches.
+    // Bind this lookup to the specific window we just created. Reopening
+    // replaces the closure, and a retained reference to an old window
+    // remains ineligible. Nothing is registered on the renderer's IPC.
+    const contents = window.webContents;
+    Object.defineProperty(app, "matchCatalogRoot", {
+      configurable: true,
+      value(viewId: unknown, source: unknown, expectedUuid: unknown) {
+        return window.isDestroyed() || contents.isDestroyed()
+          ? { matched: false, count: 0 }
+          : bridge.matchCatalogRootForTest(
+              contents,
+              viewId,
+              source,
+              expectedUuid,
+            );
+      },
+    });
+  }
   void window.loadURL(entryURL).catch(() => {
     if (!window.isDestroyed())
       dialog.showErrorBox(

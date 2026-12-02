@@ -87,6 +87,9 @@ jobs:
       - name: Exercise the public desktop interface
         if: runner.os == 'macOS'
         run: npm run test:ui
+      - name: Verify the Mac directory with isolated synthetic roots
+        if: runner.os == 'macOS'
+        run: npm run test:catalog:mac
       - name: Interrupt the owned coordinator and verify read-only recovery
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.native-smoke.outcome == 'success' }}
         run: npm run test:recovery

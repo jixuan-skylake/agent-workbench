@@ -127,6 +127,66 @@ const failure = (code: string, reason?: string) => ({
   error: { code, ...(reason === undefined ? {} : { reason }) },
 });
 
+it("onlyOneExpectedUuid counts the requested root in a verified publication", async () => {
+  const afterRead = barrier<null>();
+  let holdPostVerification = false;
+  const { catalog, owner, grant, refresh } = fixture(
+    {
+      listPage: async () => {
+        holdPostVerification = true;
+        return ok(page(rootA, rootB));
+      },
+      verifyScope: async () => {
+        if (holdPostVerification) return afterRead.enter();
+        return null;
+      },
+    },
+    25,
+  );
+  const target = await grant();
+  expect(typeof catalog.matchPublishedRoot).toBe("function");
+  const match = (uuid: string, sender = owner, source = target.source) =>
+    catalog.matchPublishedRoot(sender, target.viewId, source, uuid);
+  const miss = { matched: false, count: 0 };
+  expect(match(rootA)).toEqual(miss);
+  const read = refresh(target);
+  await afterRead.entered;
+  expect(match(rootA)).toEqual(miss);
+  afterRead.resolve(null);
+  expect(value(await read).coverage.totalVisible).toBe(2);
+  expect(match(rootA.toUpperCase())).toEqual({ matched: true, count: 1 });
+  expect(match(rootB)).toEqual({ matched: true, count: 1 });
+  expect(match("12345678-abcd-4000-8000-000000000003")).toEqual(miss);
+  expect(match("12345678")).toEqual(miss);
+  expect(match(rootA, Symbol())).toEqual(miss);
+  expect(match(rootA, owner, "codex")).toEqual(miss);
+  value(await catalog.close(owner, 1));
+  expect(match(rootA)).toEqual(miss);
+});
+
+it("latePageCannotRestoreRevokedView even when the previous read returns a valid root", async () => {
+  const nextPage = barrier<Result<ScopedPage>>();
+  const { catalog, owner, grant, refresh, next } = fixture({
+    listPage: async (_scope, offset) =>
+      offset === 0 ? ok(page(rootA)) : nextPage.enter(),
+  });
+  const target = await grant();
+  expect(typeof catalog.matchPublishedRoot).toBe("function");
+  const match = (uuid: string) =>
+    catalog.matchPublishedRoot(owner, target.viewId, target.source, uuid);
+  const first = value(await refresh(target));
+  expect(match(rootA)).toEqual({ matched: true, count: 1 });
+  const later = next(target, continuation(first));
+  await nextPage.entered;
+  const miss = { matched: false, count: 0 };
+  expect(match(rootA)).toEqual(miss);
+  value(await catalog.revoke(owner, target));
+  nextPage.resolve(ok(page(rootB)));
+  expect(await later).toMatchObject(failure("FORBIDDEN"));
+  expect(match(rootA)).toEqual(miss);
+  expect(match(rootB)).toEqual(miss);
+});
+
 it("validates exact public parameter and invalidation shapes without invoking accessors", () => {
   const target = { viewId: projectA, source: "claude-code" };
   expect(

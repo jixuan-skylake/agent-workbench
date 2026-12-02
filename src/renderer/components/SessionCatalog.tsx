@@ -429,7 +429,13 @@ export function SessionCatalog({
   }
 
   return (
-    <section className="session-catalog" aria-label="会话目录">
+    // Identify this open view for same-view acceptance. The token is already
+    // issued to this document by openCatalog and contains no vendor data.
+    <section
+      className="session-catalog"
+      aria-label="会话目录"
+      data-catalog-view-id={view?.id}
+    >
       <h2>会话目录</h2>
       <p className="catalog-note">按 Claude SDK 的目录分类，完整性未证。</p>
       {!view && (

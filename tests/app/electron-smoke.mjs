@@ -77,6 +77,145 @@ async function exit() {
   }
 }
 
+/** A complete parent install must not satisfy the child app's SDK guard. */
+async function checkNoAncestorSdk() {
+  const parent = join(area, "ancestor-sdk");
+  const appRoot = join(parent, "app");
+  await mkdir(join(appRoot, "scripts"), { recursive: true });
+  await mkdir(join(appRoot, "src/catalog"), { recursive: true });
+  await mkdir(join(appRoot, "node_modules"));
+  await symlink(join(root, "node_modules"), join(parent, "node_modules"));
+  for (const path of [
+    "package-lock.json",
+    "scripts/build-app.mjs",
+    "scripts/renderer-resources.mjs",
+    "src/catalog/claude-installation.ts",
+  ]) {
+    await copyFile(join(root, path), join(appRoot, path));
+  }
+  const manifest = JSON.parse(
+    await readFile(join(root, "package.json"), "utf8"),
+  );
+  // An independent later version guard prevents the RED candidate reaching
+  // the actual build or downloading anything in this deliberately broken app.
+  manifest.devDependencies.electron = "synthetic-mismatch";
+  await writeFile(join(appRoot, "package.json"), JSON.stringify(manifest));
+  await assert.rejects(
+    runElectron(process.execPath, [join(appRoot, "scripts/build-app.mjs")], {
+      cwd: appRoot,
+      timeout: 15_000,
+    }),
+    (error) => {
+      assert.equal(error.code, 1);
+      assert.match(
+        error.stderr,
+        /Installed Claude SDK differs from the verified catalog release/,
+      );
+      return true;
+    },
+  );
+  check("the build refuses an SDK from an ancestor installation");
+}
+
+/**
+ * The production main is loaded unchanged. A disposable launcher keeps its
+ * BrowserWindow hidden and directs normal userData away from the real account.
+ * The packaged case exercises Electron's packaged signal without creating or
+ * claiming to verify a signed installer.
+ */
+async function noOracleOutsideIsolatedMain() {
+  const fixture = join(area, "catalog-gates-app");
+  await mkdir(fixture);
+  await writeFile(join(fixture, "package.json"), '{"main":"main.cjs"}');
+  await writeFile(
+    join(fixture, "main.cjs"),
+    `
+      const Module = require("node:module");
+      const electron = require("electron");
+      const { app, BrowserWindow } = electron;
+      app.setPath("userData", process.env.WORKBENCH_FIXTURE_FALLBACK);
+      void app.dock?.hide();
+      if (process.env.WORKBENCH_FIXTURE_PACKAGED === "yes")
+        Object.defineProperty(app, "isPackaged", { value: true });
+      const hidden = new Proxy(BrowserWindow, {
+        construct(Target, [options]) {
+          return new Target({ ...options, show: false });
+        },
+      });
+      const entry = ${JSON.stringify(join(root, "dist/main/main.cjs"))};
+      const load = Module._load;
+      Module._load = function (id, parent, ...rest) {
+        if (id === "electron" && parent?.filename === entry)
+          return new Proxy(electron, {
+            get(target, key) {
+              return key === "BrowserWindow" ? hidden : Reflect.get(target, key);
+            },
+          });
+        return load.call(this, id, parent, ...rest);
+      };
+      try {
+        require(entry);
+      } finally {
+        Module._load = load;
+      }
+    `,
+  );
+  for (const [nodeEnv, explicitProfile, packaged] of [
+    ["production", false, false],
+    ["production", true, false],
+    ["test", false, false],
+    ["test", true, true],
+  ]) {
+    const base = await mkdtemp(join(area, "catalog-gate-"));
+    const fallback = join(base, "fallback");
+    const isolated = join(base, "explicit");
+    await mkdir(fallback);
+    await mkdir(isolated);
+    running = await electron.launch({
+      executablePath: electronPath,
+      args: [
+        fixture,
+        ...(explicitProfile ? [`--workbench-test-user-data=${isolated}`] : []),
+        "--workbench-test-hidden",
+      ],
+      chromiumSandbox: true,
+      cwd: fixture,
+      env: {
+        HOME: base,
+        NODE_ENV: nodeEnv,
+        WORKBENCH_FIXTURE_FALLBACK: fallback,
+        WORKBENCH_FIXTURE_PACKAGED: packaged ? "yes" : "no",
+      },
+      timeout: 20_000,
+    });
+    const page = await running.firstWindow({ timeout: 10_000 });
+    await page.waitForFunction(
+      () => document.getElementById("startup-status")?.textContent === "",
+    );
+    assert.deepEqual(
+      await running.evaluate(({ app, BrowserWindow }) => ({
+        packaged: app.isPackaged,
+        visible: BrowserWindow.getAllWindows()[0].isVisible(),
+        isolated:
+          app.getPath("userData") !== process.env.WORKBENCH_FIXTURE_FALLBACK,
+        present: "matchCatalogRoot" in app,
+        type: typeof app.matchCatalogRoot,
+      })),
+      {
+        packaged,
+        visible: false,
+        isolated: false,
+        present: false,
+        type: "undefined",
+      },
+    );
+    await exit();
+  }
+  check(
+    "noOracleOutsideIsolatedMain: app property is absent with any gate missing",
+  );
+}
+
 /** A real same-profile command reaches this app through Electron's lock. */
 async function relaunchPrimary({ minimized = false } = {}) {
   const profileArg = `--workbench-test-user-data=${userData}`;
@@ -680,6 +819,7 @@ async function checkBadLedger(directory, reason, prepare) {
 }
 
 try {
+  await checkNoAncestorSdk();
   await mkdir(selected);
   const page = await launch(userData);
   const windowOptions = await running.evaluate(({ BrowserWindow, app }) => {
@@ -739,6 +879,8 @@ try {
       require: typeof window.require,
       process: typeof window.process,
       ipcRenderer: typeof window.ipcRenderer,
+      rendererOracle: typeof window.matchCatalogRoot,
+      preloadOracle: typeof window.workbench.matchCatalogRoot,
     },
     popupDenied: window.open("about:blank") === null,
   }));
@@ -763,6 +905,8 @@ try {
       require: "undefined",
       process: "undefined",
       ipcRenderer: "undefined",
+      rendererOracle: "undefined",
+      preloadOracle: "undefined",
     },
     popupDenied: true,
   });
@@ -1185,6 +1329,7 @@ try {
   await checkBadLedger(join(area, "corrupt"), "corrupt", (path) =>
     writeFile(path, Buffer.alloc(600, 0x5a)),
   );
+  await noOracleOutsideIsolatedMain();
   console.log(`Verified ${checks.length} Electron smoke stages.`);
 } finally {
   await exit();

@@ -22,6 +22,7 @@ import { rebuild } from "@electron/rebuild";
 import { build } from "esbuild";
 import { extract } from "tar";
 import { build as buildRenderer } from "vite";
+import { locateClaudeSdk } from "../src/catalog/claude-installation.ts";
 import { publishRendererResources } from "./renderer-resources.mjs";
 
 /* global fetch, AbortSignal */
@@ -37,20 +38,13 @@ const lock = JSON.parse(
 const electronManifest = JSON.parse(
   await readFile(join(installed("electron"), "package.json"), "utf8"),
 );
-// Node resolves the SDK's ESM entry without loading it. Only the isolated
-// utility may import it. Its path-length scope rule depends on this version.
+// Use the runtime's confined locator from the final main entry directory.
+// This checks the app's own installation without importing the vendor SDK.
 const claudeSdkName = "@anthropic-ai/claude-agent-sdk";
-const claudeManifest = JSON.parse(
-  await readFile(
-    join(dirname(require.resolve(claudeSdkName)), "package.json"),
-    "utf8",
-  ),
-);
 if (
-  claudeManifest.version !== "0.3.334" ||
-  manifest.dependencies[claudeSdkName] !== claudeManifest.version ||
-  lock.packages[`node_modules/${claudeSdkName}`].version !==
-    claudeManifest.version
+  manifest.dependencies[claudeSdkName] !== "0.3.334" ||
+  lock.packages[`node_modules/${claudeSdkName}`]?.version !== "0.3.334" ||
+  !(await locateClaudeSdk(join(root, "dist/main")))
 )
   throw new Error(
     "Installed Claude SDK differs from the verified catalog release.",

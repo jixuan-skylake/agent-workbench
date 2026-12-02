@@ -34,6 +34,11 @@ const maxPages = 80;
 const maxRawRows = 2_000;
 const claude = "claude-code";
 
+export interface CatalogRootMatch {
+  matched: boolean;
+  count: 0 | 1;
+}
+
 export interface ProjectScope {
   readonly projectId: string;
   readonly directoryIdentity: Readonly<DirectoryIdentity>;
@@ -536,6 +541,33 @@ export class Catalog {
     changeState(runtime, { status: "reading", reason: null });
     previous?.controller.abort();
     return operation.result;
+  }
+
+  /** The trusted host can compare one UUID against a completed publication.
+   * The map is populated only after post-read verification. This synchronous
+   * lookup never touches the source or measures the total size of the page.
+   */
+  matchPublishedRoot(
+    owner: symbol,
+    viewId: unknown,
+    source: unknown,
+    expectedUuid: unknown,
+  ): CatalogRootMatch {
+    if (
+      source !== claude ||
+      !isCatalogUuid(viewId) ||
+      !isCatalogUuid(expectedUuid)
+    )
+      return { matched: false, count: 0 };
+    const runtime = this.#view(owner, viewId.toLowerCase())?.sources.get(
+      claude,
+    );
+    const matched =
+      !!runtime?.scope &&
+      !runtime.pending &&
+      runtime.state.status === "partial" &&
+      runtime.snapshot?.rootKeys.has(expectedUuid.toLowerCase()) === true;
+    return { matched, count: matched ? 1 : 0 };
   }
 
   #view(owner: symbol, id: string): View | undefined {

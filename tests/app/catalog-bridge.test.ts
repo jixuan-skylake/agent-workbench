@@ -146,6 +146,43 @@ const read = (target: CatalogTarget) =>
     mode: "refresh",
   });
 
+it("matches only the live trusted frame and current owner while capture is allowed", async () => {
+  const target = await open();
+  expect(value(await grant(target)).granted).toBe(true);
+  expect(value(await read(target)).state.status).toBe("partial");
+  expect(typeof bridge.matchCatalogRootForTest).toBe("function");
+  const match = (sender = win, viewId = target.viewId) =>
+    bridge.matchCatalogRootForTest(sender, viewId, source, rootId);
+  const miss = { matched: false, count: 0 };
+  expect(match()).toEqual({ matched: true, count: 1 });
+  expect(match(document())).toEqual(miss);
+  expect(match(win, randomUUID())).toEqual(miss);
+  alive = false;
+  expect(match()).toEqual(miss);
+  alive = true;
+  win.mainFrame.url = "file:///different-document/index.html";
+  expect(match()).toEqual(miss);
+  win.mainFrame.url = url;
+  const originalFrame = win.mainFrame;
+  win.mainFrame = { url };
+  expect(match()).toEqual(miss);
+  win.mainFrame = originalFrame;
+  bridge.setCatalogCaptureLock(source, true);
+  expect(match()).toEqual(miss);
+  bridge.setCatalogCaptureLock(source, false);
+  expect(match()).toEqual(miss);
+  expect(value(await grant(target)).granted).toBe(true);
+  expect(value(await read(target)).state.status).toBe("partial");
+  bridge.reloadWindow(win);
+  expect(match()).toEqual(miss);
+  const reopened = await open();
+  expect(value(await grant(reopened)).granted).toBe(true);
+  value(await read(reopened));
+  expect(match(win, reopened.viewId)).toEqual({ matched: true, count: 1 });
+  bridge.stopCatalog();
+  expect(match(win, reopened.viewId)).toEqual(miss);
+});
+
 it("cancelNativeGrantAfterRevoke seals native confirmation before its answer", async () => {
   const target = await open();
   const prompt = Promise.withResolvers<"approved">();

@@ -6,7 +6,7 @@
  * document and passes only projected states and rows. Persistent receipt
  * authorization is intentionally wider.
  */
-import { Catalog } from "../catalog/catalog.js";
+import { Catalog, type CatalogRootMatch } from "../catalog/catalog.js";
 import {
   CATALOG_SOURCES,
   validateCatalogTarget,
@@ -225,6 +225,32 @@ export class WorkbenchBridge {
         catalog.invalidateSource(owner, source, "service-unavailable");
       }
     }
+  }
+
+  /** Main-only test hook. Resolve the bound sender's current document at
+   * call time, including its live frame, trusted URL and capture state.
+   */
+  matchCatalogRootForTest(
+    sender: Sender,
+    viewId: unknown,
+    source: unknown,
+    expectedUuid: unknown,
+  ): CatalogRootMatch {
+    const state = this.#windows.get(sender);
+    if (
+      !state ||
+      source !== "claude-code" ||
+      this.#catalogStopped ||
+      this.#captureLocks.has(source) ||
+      !this.#catalogDocumentIsLive(sender, state)
+    )
+      return { matched: false, count: 0 };
+    return state.catalog.matchPublishedRoot(
+      state.owner,
+      viewId,
+      source,
+      expectedUuid,
+    );
   }
 
   #catalogDocumentIsLive(sender: Sender, state: WindowOwner): boolean {
