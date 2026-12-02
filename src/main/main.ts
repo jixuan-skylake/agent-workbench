@@ -1,0 +1,196 @@
+/**
+ * Desktop bootstrap: one application instance, one database utility process and
+ * registered sandboxed windows. Project roots are never used as application
+ * working directories. SQLite and provider processes stay outside this window
+ * and no public endpoint can launch a command or read a project file.
+ */
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  session,
+  utilityProcess,
+} from "electron";
+import { mkdir } from "node:fs/promises";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { methods, WorkbenchBridge } from "./bridge.js";
+import { CoordinatorClient } from "./coordinator-client.js";
+import { DirectoryLeases } from "./directories.js";
+
+const applicationName = "Agent Workbench";
+const rendererRoot = join(__dirname, "../renderer");
+const uiFile = join(rendererRoot, "index.html");
+const devURL = "http://127.0.0.1:5173/";
+const useDevServer =
+  !app.isPackaged && process.argv.includes(`--workbench-dev-url=${devURL}`);
+const uiURL = useDevServer ? devURL : pathToFileURL(uiFile).href;
+const testMode = !app.isPackaged && process.env.NODE_ENV === "test";
+let coordinator: CoordinatorClient | undefined;
+let shuttingDown = false;
+let shutdownComplete = false;
+
+function configureStorage(): void {
+  app.setName(applicationName);
+  const testPrefix = "--workbench-test-user-data=";
+  const argument = testMode
+    ? process.argv.find((arg) => arg.startsWith(testPrefix))
+    : undefined;
+  if (argument) {
+    const directory = argument.slice(testPrefix.length);
+    if (!isAbsolute(directory))
+      throw new Error("Test userData path must be absolute.");
+    app.setPath("userData", directory);
+  }
+}
+
+function lockWindow(window: BrowserWindow, bridge: WorkbenchBridge): void {
+  const contents = window.webContents;
+  bridge.addWindow(contents, async () => {
+    if (window.isDestroyed()) return null;
+    const result = await dialog.showOpenDialog(window, {
+      title: "选择项目文件夹",
+      properties: ["openDirectory"],
+    });
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-attach-webview", (event) => event.preventDefault());
+  contents.on("will-redirect", (event) => event.preventDefault());
+  contents.on("will-navigate", (event) => event.preventDefault());
+  contents.on("will-frame-navigate", (event) => event.preventDefault());
+  contents.on("did-start-navigation", (event) => {
+    if (event.isMainFrame && !event.isSameDocument)
+      bridge.reloadWindow(contents);
+  });
+  contents.on("render-process-gone", () => bridge.reloadWindow(contents));
+  contents.once("destroyed", () => bridge.removeWindow(contents));
+}
+
+function createWindow(bridge: WorkbenchBridge): void {
+  const window = new BrowserWindow({
+    width: 1200,
+    height: 800,
+    title: applicationName,
+    webPreferences: {
+      preload: join(__dirname, "../preload/preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      webviewTag: false,
+    },
+  });
+  lockWindow(window, bridge);
+  void window.loadURL(uiURL).catch(() => {
+    if (!window.isDestroyed())
+      dialog.showErrorBox(
+        applicationName,
+        "无法打开工作台界面。请完整重启应用。",
+      );
+  });
+}
+
+/**
+ * Resource requests are confined to this build's renderer directory. A local
+ * file origin alone can be broader than that directory, depending on Chromium.
+ * Main document IPC uses a stricter, exact URL check in WorkbenchBridge.
+ */
+function approvedResource(input: string): boolean {
+  try {
+    const url = new URL(input);
+    if (useDevServer) return url.origin === new URL(devURL).origin;
+    const asset = relative(rendererRoot, fileURLToPath(url));
+    return asset !== "" && !isAbsolute(asset) && asset.split(sep)[0] !== "..";
+  } catch {
+    return false;
+  }
+}
+
+async function start(): Promise<void> {
+  const userData = app.getPath("userData");
+  await mkdir(userData, { recursive: true, mode: 0o700 });
+  if (shuttingDown) return;
+
+  const rendererSession = session.defaultSession;
+  rendererSession.setPermissionRequestHandler(
+    (_contents, _permission, respond) => respond(false),
+  );
+  rendererSession.setPermissionCheckHandler(() => false);
+  rendererSession.on("will-download", (event) => event.preventDefault());
+  rendererSession.webRequest.onBeforeRequest((request, respond) => {
+    respond({ cancel: !approvedResource(request.url) });
+  });
+
+  const worker = utilityProcess.fork(
+    join(__dirname, "../coordinator/worker.cjs"),
+    [
+      join(userData, "workbench.sqlite3"),
+      join(__dirname, "../native/electron/better_sqlite3.node"),
+    ],
+    { serviceName: "Agent Workbench local coordinator" },
+  );
+  coordinator = new CoordinatorClient(worker);
+  void coordinator.ready().then((ready) => {
+    if (!ready.ok)
+      console.warn("[workbench]", ready.error.code, ready.error.reason ?? "");
+    // Safe technical metadata only for isolated app launch verification.
+    if (testMode && ready.ok)
+      console.info("[workbench] utility", JSON.stringify(ready.value));
+  });
+
+  const bridge = new WorkbenchBridge(coordinator, new DirectoryLeases(), uiURL);
+  for (const method of methods) {
+    ipcMain.handle(`workbench:${method}`, (event, ...args: unknown[]) =>
+      bridge.invoke(method, event, ...args),
+    );
+  }
+  app.on("activate", () => {
+    if (!shuttingDown && BrowserWindow.getAllWindows().length === 0)
+      createWindow(bridge);
+  });
+  createWindow(bridge);
+}
+
+configureStorage();
+app.enableSandbox();
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    const window = BrowserWindow.getAllWindows()[0];
+    if (window?.isMinimized()) window.restore();
+    window?.focus();
+  });
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") app.quit();
+  });
+  app.on("before-quit", (event) => {
+    if (shutdownComplete || !coordinator) {
+      shuttingDown = true;
+      return;
+    }
+    event.preventDefault();
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void coordinator.close().finally(() => {
+      shutdownComplete = true;
+      app.quit();
+    });
+  });
+  void app
+    .whenReady()
+    .then(start)
+    .catch(() => {
+      console.warn("[workbench] SERVICE_UNAVAILABLE");
+      dialog.showErrorBox(
+        applicationName,
+        "无法启动本地工作台。请检查应用是否完整安装。",
+      );
+      app.quit();
+    });
+}
