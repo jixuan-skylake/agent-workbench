@@ -663,8 +663,8 @@ async function foundation() {
   // The previous error stays visible during a retry. Each completion must
   // show the exact error with no pending write within the same deadline.
   const settledWithStorageError = workspace.filter({
-    has: storageError,
-    hasNot: pendingWrite,
+    has: storageError.filter({ visible: true }),
+    hasNot: pendingWrite.filter({ visible: true }),
   });
   // Allow the coordinator's 10-second RPC budget plus time to render the reply.
   const lockResponseTimeout = 12_000;
