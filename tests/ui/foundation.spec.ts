@@ -23,7 +23,7 @@ import {
   type ElectronApplication,
   type Page,
 } from "playwright";
-import { runReviewChecks } from "./foundation-review.ts";
+import { runReviewChecks, withMemberInspector } from "./foundation-review.ts";
 import { runWorkerRecovery } from "./recovery.spec.ts";
 
 const electronPath: string = createRequire(import.meta.url)("electron");
@@ -146,7 +146,53 @@ async function frame(page: Page) {
   }));
 }
 
-async function recordLayout(page: Page, stage: string) {
+async function recordLayout(
+  page: Page,
+  stage: string,
+  emulate?: { width: number; height: number },
+) {
+  // Device metrics affect only the disposable renderer. Capture them via the
+  // same session because a native window cannot expose an off-screen width.
+  if (emulate) {
+    const session = await page.context().newCDPSession(page);
+    try {
+      await session.send("Emulation.setDeviceMetricsOverride", {
+        ...emulate,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await page.waitForFunction(
+        ({ width, height }) =>
+          window.innerWidth === width && window.innerHeight === height,
+        emulate,
+      );
+      const observed = await frame(page);
+      assert.ok(observed.docWidth <= observed.width, JSON.stringify(observed));
+      const { data } = await session.send("Page.captureScreenshot", {
+        format: "png",
+        captureBeyondViewport: false,
+      });
+      const png = Buffer.from(data, "base64");
+      const screenshot = {
+        width: png.readUInt32BE(16),
+        height: png.readUInt32BE(20),
+      };
+      assert.deepEqual(screenshot, emulate);
+      await writeFile(join(evidence, `ui-${stage}.png`), png);
+      await writeFile(
+        join(evidence, `layout-${stage}.json`),
+        JSON.stringify({ ...observed, mode: "emulated", screenshot }, null, 2) +
+          "\n",
+      );
+      return observed;
+    } finally {
+      try {
+        await session.send("Emulation.clearDeviceMetricsOverride");
+      } finally {
+        await session.detach();
+      }
+    }
+  }
   const observed = await frame(page);
   assert.ok(observed.docWidth <= observed.width, JSON.stringify(observed));
   // Playwright clips to CSS dimensions when Electron's native zoom scales
@@ -285,9 +331,7 @@ async function foundation() {
     .getByText("主 Agent 的连接尚未验证，暂时无法发送消息。", { exact: true })
     .waitFor();
   await page.screenshot({ path: join(evidence, "ui-project.png") });
-  const wide = await recordLayout(page, "wide");
-  assert.equal(wide.shelf, 224);
-  assert.equal(wide.inspector, 304);
+  const natural = await recordLayout(page, "natural");
   const defaultSize = await application!.evaluate(
     ({ BrowserWindow, screen }) => {
       const window = BrowserWindow.getAllWindows()[0];
@@ -304,6 +348,25 @@ async function foundation() {
   await writeFile(
     join(evidence, "native-window-size.json"),
     JSON.stringify(defaultSize, null, 2) + "\n",
+  );
+  // Check the real content width against the shipped 1179px collapse
+  // breakpoint. The native frame's requested width is only an upper bound.
+  assert.equal(natural.inspector, natural.width >= 1180 ? 304 : 0);
+  assert.equal(natural.shelf, natural.width > 710 ? 224 : natural.width);
+  const wide = await recordLayout(page, "emulated-wide", {
+    width: 1440,
+    height: 900,
+  });
+  assert.deepEqual([wide.shelf, wide.inspector], [224, 304]);
+  const compact = await recordLayout(page, "emulated-compact", {
+    width: 1000,
+    height: 700,
+  });
+  assert.deepEqual([compact.shelf, compact.inspector], [224, 0]);
+  await page.waitForFunction(
+    ({ width, height }) =>
+      window.innerWidth === width && window.innerHeight === height,
+    { width: natural.width, height: natural.height },
   );
 
   const add = page.getByRole("button", { name: "添加成员", exact: true });
@@ -352,14 +415,18 @@ async function foundation() {
   await page.getByText("已加入项目 · 尚未派工", { exact: true }).waitFor();
   await page.screenshot({ path: join(evidence, "ui-member-added.png") });
   await page.getByRole("button", { name: "完成", exact: true }).click();
-  await page.getByRole("button", { name: /Claude Code/ }).click();
-  assert.equal(await target.isDisabled(), true);
+  await withMemberInspector(page, async (inspector) => {
+    await inspector.getByRole("button", { name: /Claude Code/ }).click();
+    assert.equal(await target.isDisabled(), true);
+  });
   await addMember("非常用名字", "测试");
   await page
     .getByText("已是项目成员，本次未修改姓名或职责", { exact: true })
     .waitFor();
   await page.getByRole("button", { name: "完成", exact: true }).click();
-  await page.getByRole("button", { name: /Claude Code/ }).waitFor();
+  await withMemberInspector(page, async (inspector) => {
+    await inspector.getByRole("button", { name: /Claude Code/ }).waitFor();
+  });
   assert.equal(await page.getByText("非常用名字", { exact: true }).count(), 0);
   assert.equal(await target.isDisabled(), true);
 
@@ -374,7 +441,9 @@ async function foundation() {
   await journal.close();
   await page.reload();
   await page.getByRole("heading", { name: "合成项目", exact: true }).waitFor();
-  await page.getByRole("button", { name: /Claude Code/ }).waitFor();
+  await withMemberInspector(page, async (inspector) => {
+    await inspector.getByRole("button", { name: /Claude Code/ }).waitFor();
+  });
   assert.deepEqual(counts(), unchanged);
 
   const beforeRestart = await browserJournal(page);
@@ -384,7 +453,9 @@ async function foundation() {
   const restarted = await launch();
   await restarted.getByText("已加入项目 · 尚未派工", { exact: true }).waitFor();
   await restarted.getByRole("button", { name: "完成", exact: true }).click();
-  await restarted.getByRole("button", { name: /Claude Code/ }).waitFor();
+  await withMemberInspector(restarted, async (inspector) => {
+    await inspector.getByRole("button", { name: /Claude Code/ }).waitFor();
+  });
   assert.equal(
     await restarted.getByLabel("发送给 Codex", { exact: true }).isDisabled(),
     true,
@@ -478,7 +549,7 @@ async function foundation() {
   await restarted.keyboard.press("Escape");
   await zoomSheet.waitFor({ state: "hidden" });
   console.log(
-    `PASS default outer ${defaultSize.actual.join("×")} (display-constrained), minimum outer 1000×700, collapsed inspector and actual 200% zoom/scroll`,
+    `PASS natural outer ${defaultSize.actual.join("×")} with ${natural.width}×${natural.height} CSS content, emulated 1440×900 wide and 1000×700 compact, minimum outer 1000×700 and actual 200% zoom/scroll`,
   );
 
   const missing = await browserJournal(restarted);

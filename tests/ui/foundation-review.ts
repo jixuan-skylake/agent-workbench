@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { IpcMainInvokeEvent } from "electron";
 import Database from "better-sqlite3";
-import type { ElectronApplication, Page } from "playwright";
+import type { ElectronApplication, Locator, Page } from "playwright";
 
 type Handler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
 type Gate = { arrived: Promise<boolean>; release: () => void };
@@ -25,6 +25,29 @@ interface Fixture {
     close: () => Promise<void>;
   }>;
   scenario?: Scenario;
+}
+
+/** Inspect membership through the public toggle on compact windows. Restore
+ * its original visibility so later layout scenarios start independently. */
+export async function withMemberInspector(
+  page: Page,
+  check: (inspector: Locator) => Promise<void>,
+) {
+  const inspector = page.getByRole("complementary", {
+    name: "项目成员",
+    exact: true,
+    includeHidden: true,
+  });
+  await inspector.waitFor({ state: "attached" });
+  const opened = !(await inspector.isVisible());
+  const toggle = page.getByRole("button", { name: /^成员（\d+）$/ });
+  if (opened) await toggle.click();
+  try {
+    await inspector.waitFor();
+    await check(inspector);
+  } finally {
+    if (opened) await toggle.click();
+  }
 }
 
 function read<T>(profile: string, sql: string): T[] {
@@ -229,13 +252,15 @@ export async function runReviewChecks({
     await dialog.getByRole("button", { name: "加入项目", exact: true }).click();
     await page.getByText("已加入项目 · 尚未派工", exactLabel).waitFor();
     await page.getByRole("button", { name: "完成", exact: true }).click();
-    await page
-      .getByRole("button", { name: `${label} · 审查`, exact: true })
-      .click();
-    assert.equal(
-      await page.getByLabel("发送给 Codex", exactLabel).isDisabled(),
-      true,
-    );
+    await withMemberInspector(page, async (inspector) => {
+      await inspector
+        .getByRole("button", { name: `${label} · 审查`, exact: true })
+        .click();
+      assert.equal(
+        await page.getByLabel("发送给 Codex", exactLabel).isDisabled(),
+        true,
+      );
+    });
     const members = read<{
       name: string;
       role: string;
@@ -310,12 +335,14 @@ export async function runReviewChecks({
   await page.getByRole("button", { name: "加入项目", exact: true }).click();
   await page.getByText("已加入项目 · 尚未派工", { exact: true }).waitFor();
   await page.getByRole("button", { name: "完成", exact: true }).click();
-  await page
-    .getByRole("button", {
-      name: "甲项目专属别名（Claude Code） · 审查",
-      exact: true,
-    })
-    .waitFor();
+  await withMemberInspector(page, async (inspector) => {
+    await inspector
+      .getByRole("button", {
+        name: "甲项目专属别名（Claude Code） · 审查",
+        exact: true,
+      })
+      .waitFor();
+  });
   const [submitted] = capture.additions;
   assert.ok(submitted);
   await capture.close();

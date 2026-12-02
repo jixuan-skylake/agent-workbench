@@ -9,7 +9,7 @@ F0 实现了本地连接登记、选择项目目录、指定唯一主 Agent、�
 | 范围 | 验证入口与可观察结果 |
 | --- | --- |
 | 真实库与幂等 | 两平台运行 `npm run test:unit`。使用真实 SQLite 检查事务、目录与授权约束、成员容量、事件分页、同请求重试、载荷冲突及丢回执时的只读恢复。 |
-| 损坏、未来版本与恢复边界 | Node 与 macOS Electron 覆盖损坏库、未来格式、WAL 歧义和持锁错误。无法验证的 WAL 保守返回 `STORAGE_ERROR / wal-unverified` 并保存已有字节。某些正常崩溃留下的歧义也会阻断；F0 不自动截断、重置或做完整灾难恢复。 |
+| 损坏、未来版本与恢复边界 | Node 单测复现 WAL 歧义。无法验证的 WAL 保守返回 `STORAGE_ERROR / wal-unverified` 并保存已有字节，某些正常崩溃留下的歧义也会阻断。macOS Electron 烟测实测持锁、未来 schema、未知 schema 和损坏文件。F0 不自动截断、重置或做完整灾难恢复。 |
 | Electron 原生及安全边界 | macOS 运行 `npm run test:electron`，从实际 utility 加载隔离编译的 SQLite，检查 sandbox、限定的 IPC/本地资源、真实错误与回执、进程退出和重启。构建在两平台执行。 |
 | 公开界面 | macOS 运行 `npm run test:ui`，覆盖首个项目引导、准确的主 Agent 收件人、同名连接、选目录后的消失与重新选择、成员添加与幂等、消息禁用、项目切换、重启、键盘和 200% 布局，并检查跨项目回执隔离。 |
 | 真实进程中断 | macOS 运行 `npm run test:recovery`。对当前测试的所拥有 utility 核对身份后暂停，通过公开界面登记合成连接，确认请求待定与 journal 后终止该进程。实际重启，从同一 profile 看到查无回执、原 journal 字节仍在，SQLite 无新增实体、事件或回执。手动清除后恢复新操作。 |
@@ -20,7 +20,7 @@ F0 实现了本地连接登记、选择项目目录、指定唯一主 Agent、�
 
 准确命令见[开发协作](../../CONTRIBUTING.md)。Node 24.23.0 使用随 better-sqlite3 13.2.0 发布的本机预构建。macOS arm64 的实测 Node 模块 ABI 为 137，Electron 45.5.0 自带的 Node 24.22.3 为 150，两者均支持 Node-API 10。模块 ABI 数值的差异本身不足以判定 Node-API 模块不兼容。项目仍分别保留 Node 预构建和经校验的 Electron 隔离构建，且以真实 Electron 加载作为门槛。
 
-Playwright 的 Electron 支持为实验性。自动化使用 sandbox，默认隔离进程和测试资料。公开 UI 测试对原生目录选择器提供合成返回值；自然窗口大小受宿主工作区限制。实际目录选择器及可见界面需另验。测试资料不使用真实项目内容、凭据、供应商会话或用量，上传不含测试数据库或原始 journal。[Playwright Electron 文档](https://playwright.dev/docs/api/class-electron)
+Playwright 的 Electron 支持为实验性。自动化使用 sandbox，默认隔离进程和测试资料。公开 UI 测试对原生目录选择器提供合成返回值。自然窗口按实际 CSS 内容宽度核对布局，大小受宿主工作区限制。另用测试 renderer 的 1440×900 和 1000×700 CSS 视口分别验证宽、窄布局，证据标注为模拟视口。实际目录选择器及可见界面需另验。测试资料不使用真实项目内容、凭据、供应商会话或用量，上传不含测试数据库或原始 journal。[Playwright Electron 文档](https://playwright.dev/docs/api/class-electron)
 
 发行包、签名、公证、自动更新、其它桌面系统运行及手机端不在 F0 验收范围。
 

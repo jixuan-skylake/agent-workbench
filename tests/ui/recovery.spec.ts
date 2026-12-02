@@ -40,7 +40,16 @@ function processIdentity(pid: number): ProcessIdentity | undefined {
       { encoding: "utf8", timeout: 1000, env: { ...process.env, LC_ALL: "C" } },
     ).trim();
   } catch (error) {
-    if ((error as { status?: number }).status === 1) return undefined;
+    const result = error as {
+      status?: number;
+      stdout?: string;
+      stderr?: string;
+    };
+    // macOS ps reports an absent PID with status 1 and no output. Diagnostic
+    // output means the observation failed and cannot establish an exit.
+    if (result.status === 1 && result.stdout === "" && result.stderr === "") {
+      return undefined;
+    }
     throw error;
   }
   const fields = /^(\d+)\s+(\S+)\s+(.{24})\s+(.+)$/.exec(line);
@@ -68,6 +77,23 @@ function sameProcess(expected: ProcessIdentity) {
   if (actual && matchesIdentity(actual, expected)) {
     return actual;
   }
+}
+
+/** The read-only exit watch ignores mutable ancestry and command lines. */
+export function hasExited(
+  expected: ProcessIdentity,
+  observe: typeof processIdentity = processIdentity,
+) {
+  const actual = observe(expected.pid);
+  if (!actual) return true;
+  assert.equal(actual.pid, expected.pid, "exit probe returned a different PID");
+  assert.ok(
+    Number.isFinite(Date.parse(actual.started)) &&
+      Number.isFinite(Date.parse(expected.started)),
+    "exit probe could not verify process birth",
+  );
+  // ps has second resolution. An ambiguous same-second reuse still waits.
+  return actual.started !== expected.started;
 }
 
 /** Match the macOS Electron Helper and its Node utility service arguments. */
@@ -177,7 +203,7 @@ export async function runWorkerRecovery(fixture: RecoveryFixture) {
     assert.match(pending.command.payload.requestId, /^[\da-f-]{36}$/i);
     signalWorker(main, worker, "SIGKILL");
     await waitUntil(
-      () => !sameProcess(worker),
+      () => hasExited(worker),
       "the interrupted utility did not exit",
     );
     await page
@@ -205,7 +231,7 @@ export async function runWorkerRecovery(fixture: RecoveryFixture) {
     }
   }
   await waitUntil(
-    () => !sameProcess(main),
+    () => hasExited(main),
     "the original Electron main did not exit",
   );
 
@@ -248,11 +274,11 @@ export async function runWorkerRecovery(fixture: RecoveryFixture) {
     }
   }
   await waitUntil(
-    () => !sameProcess(restarted.main),
+    () => hasExited(restarted.main),
     "the restarted main did not exit",
   );
   await waitUntil(
-    () => !sameProcess(restarted.worker),
+    () => hasExited(restarted.worker),
     "the restarted utility did not exit",
   );
   console.log(
