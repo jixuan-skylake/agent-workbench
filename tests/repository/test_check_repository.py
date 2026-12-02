@@ -146,7 +146,7 @@ class RepositoryGateTests(unittest.TestCase):
         self.git("add", "-f", ".env")
         result = self.run_gate()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("policy", result.stdout)
+        self.assertTrue(any(line.startswith("policy: ") for line in result.stdout.splitlines()))
         self.assertNotIn("SYNTHETIC_TEST_SENTINEL", result.stdout + result.stderr)
 
     def test_env_example_is_allowed(self):
@@ -196,7 +196,7 @@ class RepositoryGateTests(unittest.TestCase):
         self.write(EXPORTS / "VALIDATION.json", "{not json")
         result = self.run_gate()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("manifest", result.stdout)
+        self.assertTrue(any(line.startswith("manifest: ") for line in result.stdout.splitlines()))
         self.assertNotIn("Traceback", result.stderr)
 
     def test_invalid_manifest_shape_is_blocked(self):
@@ -272,6 +272,7 @@ class RepositoryGateTests(unittest.TestCase):
         self.write("README.md", "# Unstaged repaired document\n")
         result = self.run_gate(stage_updates=False)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(any(line.startswith("link: ") for line in result.stdout.splitlines()))
 
     def test_unstaged_bad_document_does_not_change_staged_view(self):
         self.write("README.md", "[尚未提交的坏链接](missing.md)\n")
@@ -285,13 +286,17 @@ class RepositoryGateTests(unittest.TestCase):
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_nested_list_and_badge_outer_links_are_checked(self):
-        self.write(
-            "README.md",
-            "1. 项目\n    - [嵌套缺失](missing.md)\n"
-            "[![图](design/exports/v0.1/preview.png)](also-missing.md)\n",
-        )
+    def test_nested_list_links_are_checked(self):
+        self.write("README.md", "1. 项目\n    - [嵌套缺失](missing.md)\n")
         self.assert_blocked("link")
+
+    def test_badge_outer_links_are_checked(self):
+        self.write("README.md", "[![图](design/exports/v0.1/preview.png)](missing.md)\n")
+        self.assert_blocked("link")
+
+    def test_untracked_unignored_export_is_blocked(self):
+        self.write(EXPORTS / "not-staged.txt", "Synthetic unexpected export\n")
+        self.assert_blocked("manifest")
 
     def test_parenthesized_filename_and_reference_links_are_supported(self):
         self.write("docs/a(b).md", "# Synthetic document\n")
