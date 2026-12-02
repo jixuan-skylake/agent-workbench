@@ -109,6 +109,7 @@ function isResult(value: unknown): value is AnyResult {
 
 export class CoordinatorClient {
   readonly #pending = new Map<string, Pending>();
+  readonly #unavailableListeners = new Set<() => void>();
   readonly #startup = Promise.withResolvers<Result<WorkerRuntime>>();
   readonly #startupTimer: NodeJS.Timeout;
   #started = false;
@@ -133,6 +134,14 @@ export class CoordinatorClient {
 
   ready(): Promise<Result<WorkerRuntime>> {
     return this.#startup.promise;
+  }
+
+  /** One-shot process-loss notification for transient state owned by main.
+   * Registrations after a terminal failure are notified immediately.
+   */
+  onUnavailable(listener: () => void): void {
+    if (this.#terminal) this.#notifyUnavailable(listener);
+    else this.#unavailableListeners.add(listener);
   }
 
   async call<M extends Exclude<Method, "close">>(
@@ -249,6 +258,17 @@ export class CoordinatorClient {
       pending.resolve(unavailable(true));
     }
     this.#pending.clear();
+    const listeners = Array.from(this.#unavailableListeners);
+    this.#unavailableListeners.clear();
+    for (const listener of listeners) this.#notifyUnavailable(listener);
     if (kill) void this.#terminate();
+  }
+
+  #notifyUnavailable(listener: () => void): void {
+    try {
+      listener();
+    } catch {
+      // External teardown cannot block cleanup of the database process.
+    }
   }
 }

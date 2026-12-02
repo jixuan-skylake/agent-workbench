@@ -49,24 +49,63 @@ function configureStorage(): void {
 
 function lockWindow(window: BrowserWindow, bridge: WorkbenchBridge): void {
   const contents = window.webContents;
-  bridge.addWindow(contents, async () => {
-    if (window.isDestroyed()) return null;
-    const result = await dialog.showOpenDialog(window, {
-      title: "选择项目文件夹",
-      properties: ["openDirectory"],
-    });
-    return result.canceled ? null : (result.filePaths[0] ?? null);
-  });
+  let confirmingCatalog = false;
+  const registerDocument = () =>
+    bridge.addWindow(
+      contents,
+      async () => {
+        if (window.isDestroyed()) return null;
+        const result = await dialog.showOpenDialog(window, {
+          title: "选择项目文件夹",
+          properties: ["openDirectory"],
+        });
+        return result.canceled ? null : (result.filePaths[0] ?? null);
+      },
+      {
+        isLive: () => !window.isDestroyed() && !contents.isDestroyed(),
+        async confirmRead(scope) {
+          if (confirmingCatalog || window.isDestroyed()) return "cancelled";
+          confirmingCatalog = true;
+          try {
+            // Bind the sheet to the original BrowserWindow. The main process
+            // supplies the exact verified directory and default profile.
+            const answer = await dialog.showMessageBox(window, {
+              type: "question",
+              title: "允许读取 Claude Code 根会话",
+              message: "允许 Claude Code SDK 读取此项目的根会话？",
+              detail: [
+                `项目目录：${scope.directoryIdentity.canonicalPath}`,
+                `本机默认 Claude 历史目录：${scope.sourceInstance.configRoot}`,
+                "SDK 按默认历史目录和项目分类读取，过程中可能短暂读取对话片段。路径编码同名、共享或迁移历史可能落入同一项目分类；此授权基于 SDK 分类。",
+                "工作台只显示根会话的短 ID、更新时间和归档状态。这些信息留在本机，不转给其他供应商。",
+                "在其他 App 输入密码或密钥前，请先在会话页撤回读取权限。",
+              ].join("\n\n"),
+              buttons: ["取消", "允许读取根会话"],
+              defaultId: 0,
+              cancelId: 0,
+            });
+            return answer.response === 1 ? "approved" : "cancelled";
+          } finally {
+            confirmingCatalog = false;
+          }
+        },
+        sendInvalidation: (notice) =>
+          contents.mainFrame.send("workbench:catalog-invalidated", notice),
+      },
+    );
   contents.setWindowOpenHandler(() => ({ action: "deny" }));
   contents.on("will-attach-webview", (event) => event.preventDefault());
   contents.on("will-redirect", (event) => event.preventDefault());
   contents.on("will-navigate", (event) => event.preventDefault());
   contents.on("will-frame-navigate", (event) => event.preventDefault());
   contents.on("did-start-navigation", (event) => {
+    // Do not admit the outgoing page into the new owner while a reload is
+    // provisional. Register a fresh owner only after the main frame commits.
     if (event.isMainFrame && !event.isSameDocument)
-      bridge.reloadWindow(contents);
+      bridge.removeWindow(contents);
   });
-  contents.on("render-process-gone", () => bridge.reloadWindow(contents));
+  contents.on("did-navigate", registerDocument);
+  contents.on("render-process-gone", () => bridge.removeWindow(contents));
   contents.once("destroyed", () => bridge.removeWindow(contents));
 }
 
@@ -158,6 +197,7 @@ async function start(): Promise<void> {
     new DirectoryLeases(),
     publication.entryURL,
   );
+  coordinator.onUnavailable(() => bridge.stopCatalog());
   for (const method of methods) {
     ipcMain.handle(`workbench:${method}`, (event, ...args: unknown[]) =>
       bridge.invoke(method, event, ...args),
@@ -205,6 +245,7 @@ async function start(): Promise<void> {
   app.once("before-quit", () => {
     // A failed utility shutdown still leaves command admission closed.
     // Retrying Quit may drain that utility, but cannot reopen a workbench.
+    bridge.stopCatalog();
     restoring?.cancel();
     app.removeListener("activate", openWorkbench);
     app.removeListener("second-instance", openWorkbench);

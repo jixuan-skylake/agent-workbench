@@ -14,6 +14,7 @@ import type {
 import { useCommands, type Command, type Receipt } from "./commands.js";
 import { ConnectionForm } from "./components/ConnectionForm.js";
 import { MemberSheet } from "./components/MemberSheet.js";
+import { SessionCatalog } from "./components/SessionCatalog.js";
 import { ProjectForm } from "./components/ProjectForm.js";
 import { connectionStatus, identityLabel, roleLabels } from "./labels.js";
 
@@ -39,11 +40,26 @@ export function App() {
   const [detailId, setDetailId] = useState("");
   const [registered, setRegistered] = useState<Connection | null>(null);
   const navigation = useRef(0);
+  const catalogNavigation = useRef(0);
+  const viewingCatalog = useRef(false);
+  const [catalogOpen, setCatalogOpen] = useState(false);
   const commands = useCommands();
   const locked = commands.pending || commands.view.state !== "empty";
   const holdsDraft = locked && (registering || screen === "create");
 
+  function setProjectCatalog(open: boolean) {
+    if (viewingCatalog.current === open) return;
+    viewingCatalog.current = open;
+    if (!open) {
+      // Seal the outgoing view before React unmounts it and before another
+      // project read can yield. The child uses this same document waterline.
+      void window.workbench.closeCatalog({ n: ++catalogNavigation.current });
+    }
+    setCatalogOpen(open);
+  }
+
   function go(next: Screen) {
+    setProjectCatalog(false);
     navigation.current++;
     setScreen(next);
     setOpenId(null);
@@ -200,7 +216,9 @@ export function App() {
       : screen === "create"
         ? "新建项目"
         : screen === "project"
-          ? "主会话"
+          ? catalogOpen
+            ? "会话"
+            : "主会话"
           : "所有项目";
   const coordinator = snapshot?.members.find(
     (member) => member.id === snapshot.project.coordinatorMemberId,
@@ -513,7 +531,10 @@ export function App() {
         )}
         {lists && snapshot && coordinator && (
           <div className="project-layout">
-            <section className="conversation" aria-label="主会话">
+            <section
+              className="conversation"
+              aria-label={catalogOpen ? "项目会话" : "主会话"}
+            >
               <div className="conversation-header">
                 <h1>{snapshot.project.name}</h1>
                 <p className="directory-label">{snapshot.project.rootPath}</p>
@@ -523,12 +544,37 @@ export function App() {
                   </p>
                 )}
               </div>
-              <div className="conversation-empty">
-                <span className="empty-symbol" aria-hidden="true">
-                  <span className="conversation-mark" />
-                </span>
-                <h2>还没有会话消息</h2>
-              </div>
+              <nav className="project-views" aria-label="项目视图">
+                <button
+                  type="button"
+                  aria-pressed={!catalogOpen}
+                  onClick={() => setProjectCatalog(false)}
+                >
+                  主会话
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={catalogOpen}
+                  onClick={() => setProjectCatalog(true)}
+                >
+                  会话
+                </button>
+              </nav>
+              {catalogOpen ? (
+                <SessionCatalog
+                  key={snapshot.project.id}
+                  api={window.workbench}
+                  projectId={snapshot.project.id}
+                  navigation={catalogNavigation}
+                />
+              ) : (
+                <div className="conversation-empty">
+                  <span className="empty-symbol" aria-hidden="true">
+                    <span className="conversation-mark" />
+                  </span>
+                  <h2>还没有会话消息</h2>
+                </div>
+              )}
               <div className="composer">
                 <label htmlFor="message">{target}</label>
                 <textarea

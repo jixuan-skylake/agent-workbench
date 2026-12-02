@@ -1,9 +1,27 @@
 /**
- * The main-process end of the eight public capabilities. A registered window's
+ * The main-process dispatch boundary for public capabilities. A registered window's
  * live main frame and exact trusted URL confer access. A per-document owner
  * binds the native directory chooser result to that page until it is replaced,
- * consumed or expired. Persistent receipt authorization is intentionally wider.
+ * consumed or expired. Catalog activity is bound independently to each live
+ * document and passes only projected states and rows. Persistent receipt
+ * authorization is intentionally wider.
  */
+import { Catalog } from "../catalog/catalog.js";
+import {
+  CATALOG_SOURCES,
+  validateCatalogTarget,
+  validateCloseCatalog,
+  validateOpenCatalog,
+  validateReadCatalog,
+  type Source as CatalogSource,
+  type SourceState,
+} from "../shared/catalog.js";
+import {
+  MacCatalogPorts,
+  catalogServiceUnavailable,
+  type CatalogSourceAdapter,
+  type CatalogWindow,
+} from "./catalog-ports.js";
 import type { CoordinatorClient, ReceiptValue } from "./coordinator-client.js";
 import {
   DirectoryLeases,
@@ -27,6 +45,15 @@ import {
   type PublicCommand,
 } from "../shared/validation.js";
 
+const catalogMethods = [
+  "openCatalog",
+  "closeCatalog",
+  "grantCatalogSource",
+  "revokeCatalogSource",
+  "readCatalog",
+] as const;
+type CatalogMethod = (typeof catalogMethods)[number];
+
 export const methods = [
   "registerConnection",
   "listConnections",
@@ -36,7 +63,11 @@ export const methods = [
   "getProject",
   "addMember",
   "listEvents",
-] as const satisfies readonly (keyof WorkbenchAPI)[];
+  ...catalogMethods,
+] as const satisfies readonly Exclude<
+  keyof WorkbenchAPI,
+  "onCatalogInvalidated"
+>[];
 
 export type BridgeMethod = (typeof methods)[number];
 interface Frame {
@@ -52,6 +83,9 @@ interface Source {
 interface WindowOwner {
   owner: symbol;
   chooseDirectory: () => Promise<string | null>;
+  window?: CatalogWindow;
+  frame?: Frame;
+  catalog: Catalog;
 }
 interface Flight {
   owner: symbol;
@@ -102,30 +136,212 @@ export class WorkbenchBridge {
   readonly #flights = new Map<string, Flight>();
   #creating = Promise.resolve();
   #dialogOpen = false;
+  #catalogStopped = false;
+  readonly #captureLocks = new Set<CatalogSource>();
 
   constructor(
     private readonly coordinator: Pick<CoordinatorClient, "call">,
     private readonly leases: DirectoryLeases,
     private readonly trustedURL: string,
+    private readonly catalogOptions: {
+      sourceAdapter?: CatalogSourceAdapter;
+      pageSize?: 1 | 25;
+    } = {},
   ) {}
 
   addWindow(
     sender: Sender,
     chooseDirectory: WindowOwner["chooseDirectory"],
+    window?: CatalogWindow,
   ): void {
     this.removeWindow(sender);
-    this.#windows.set(sender, { owner: Symbol(), chooseDirectory });
+    const owner = Symbol();
+    // Each document gets its own ports and catalog. Settings from the outgoing
+    // renderer cannot leak into a new owner even if the window is unchanged.
+    const live = (): boolean => this.#catalogDocumentIsLive(sender, state);
+    const ports = new MacCatalogPorts(
+      this.coordinator,
+      owner,
+      {
+        confirmRead: (scope) =>
+          window?.confirmRead(scope) ?? Promise.resolve("cancelled"),
+        sendInvalidation: (notice) =>
+          window?.sendInvalidation({
+            ...notice,
+            state: this.#publishedState(notice.state),
+          }),
+      },
+      live,
+      (source) =>
+        !live() || this.#catalogStopped
+          ? "service-unavailable"
+          : this.#captureLocks.has(source)
+            ? "capture-locked"
+            : null,
+      this.catalogOptions.sourceAdapter,
+    );
+    const state: WindowOwner = {
+      owner,
+      chooseDirectory,
+      window,
+      catalog: new Catalog(ports, { pageSize: this.catalogOptions.pageSize }),
+    };
+    this.#windows.set(sender, state);
   }
 
   reloadWindow(sender: Sender): void {
     const state = this.#windows.get(sender);
-    if (state) this.addWindow(sender, state.chooseDirectory);
+    if (state) this.addWindow(sender, state.chooseDirectory, state.window);
   }
 
   removeWindow(sender: Sender): void {
     const state = this.#windows.get(sender);
-    if (state) this.leases.clearOwner(state.owner);
     this.#windows.delete(sender);
+    if (state) {
+      this.leases.clearOwner(state.owner);
+      state.catalog.dropOwner(state.owner);
+    }
+  }
+
+  /** Called only by a trusted host or test fixture, never dispatched over IPC. */
+  setCatalogCaptureLock(source: CatalogSource, locked: boolean): void {
+    if (!locked) {
+      this.#captureLocks.delete(source);
+      return;
+    }
+    if (this.#captureLocks.has(source)) return;
+    this.#captureLocks.add(source);
+    for (const { owner, catalog } of this.#windows.values()) {
+      catalog.invalidateSource(owner, source, "capture-locked");
+    }
+  }
+
+  /** Worker failure or quit ends all catalog grants and seals new admission. */
+  stopCatalog(): void {
+    if (this.#catalogStopped) return;
+    this.#catalogStopped = true;
+    for (const { owner, catalog } of this.#windows.values()) {
+      for (const source of CATALOG_SOURCES) {
+        catalog.invalidateSource(owner, source, "service-unavailable");
+      }
+    }
+  }
+
+  #catalogDocumentIsLive(sender: Sender, state: WindowOwner): boolean {
+    return (
+      this.#windows.get(sender) === state &&
+      (state.window?.isLive() ?? true) &&
+      trustedFrame(
+        { sender, senderFrame: state.frame ?? null },
+        this.trustedURL,
+      )
+    );
+  }
+
+  #publishedState(state: SourceState): SourceState {
+    // The portable core starts the supported Claude grant flow at ungranted.
+    // In this build the adapter is optional. Reflect the actual integration
+    // status from the first observation, without fabricating any revision.
+    if (state.status !== "ungranted" || state.reason !== null) return state;
+    if (this.#captureLocks.has(state.source))
+      return { ...state, reason: "capture-locked" };
+    return !this.catalogOptions.sourceAdapter && state.source === "claude-code"
+      ? { ...state, status: "unavailable", reason: "not-integrated" }
+      : state;
+  }
+
+  async #catalog(
+    method: CatalogMethod,
+    { sender, senderFrame }: Source,
+    state: WindowOwner,
+    input: unknown,
+  ): Promise<Result<unknown>> {
+    if (senderFrame === null) return forbidden;
+    state.frame ??= senderFrame;
+    if (!this.#catalogDocumentIsLive(sender, state)) return forbidden;
+
+    const result = await this.#catalogCall(method, state, input);
+    if (!this.#catalogDocumentIsLive(sender, state)) {
+      state.catalog.dropOwner(state.owner);
+      return forbidden;
+    }
+    return result.ok && this.#catalogStopped && method !== "closeCatalog"
+      ? catalogServiceUnavailable
+      : result;
+  }
+
+  async #catalogCall(
+    method: CatalogMethod,
+    { catalog, owner }: WindowOwner,
+    input: unknown,
+  ): Promise<Result<unknown>> {
+    // Validate before any operation. Never pass a renderer-supplied project
+    // path, registration lease or source settings to the native ports.
+    switch (method) {
+      case "openCatalog": {
+        const parsed = validateOpenCatalog(input);
+        if (!parsed.ok) return parsed;
+        if (this.#catalogStopped) return catalogServiceUnavailable;
+        const result = await catalog.open(
+          owner,
+          parsed.value.n,
+          parsed.value.projectId,
+        );
+        if (this.#catalogStopped) {
+          catalog.dropOwner(owner);
+          return catalogServiceUnavailable;
+        }
+        if (!result.ok) return result;
+        // An already-active host lock also applies to newly opened views.
+        // This is their initial observation; Trusted ports still enforce it
+        // and only core transitions can issue subsequent revisions.
+        return {
+          ok: true,
+          value: {
+            viewId: result.value.viewId,
+            sources: result.value.sources.map((source) =>
+              this.#publishedState(source),
+            ),
+          },
+        };
+      }
+      case "closeCatalog": {
+        const parsed = validateCloseCatalog(input);
+        return parsed.ok ? catalog.close(owner, parsed.value.n) : parsed;
+      }
+      case "readCatalog": {
+        const parsed = validateReadCatalog(input);
+        if (!parsed.ok) return parsed;
+        return this.#catalogStopped
+          ? catalogServiceUnavailable
+          : catalog.read(owner, parsed.value);
+      }
+      case "grantCatalogSource":
+      case "revokeCatalogSource": {
+        const parsed = validateCatalogTarget(input);
+        if (!parsed.ok) return parsed;
+        if (this.#catalogStopped) return catalogServiceUnavailable;
+        if (method === "grantCatalogSource") {
+          const result = await catalog.grant(owner, parsed.value);
+          return result.ok
+            ? {
+                ok: true,
+                value: {
+                  ...result.value,
+                  state: this.#publishedState(result.value.state),
+                },
+              }
+            : result;
+        }
+        const result = await catalog.revoke(owner, parsed.value);
+        return result.ok
+          ? {
+              ok: true,
+              value: { state: this.#publishedState(result.value.state) },
+            }
+          : result;
+      }
+    }
   }
 
   invoke<M extends BridgeMethod>(
@@ -159,6 +375,12 @@ export class WorkbenchBridge {
       return invalidArgs;
     }
     switch (method) {
+      case "openCatalog":
+      case "closeCatalog":
+      case "grantCatalogSource":
+      case "revokeCatalogSource":
+      case "readCatalog":
+        return this.#catalog(method, source, state, args[0]);
       case "chooseDirectory":
         return this.#choose(source.sender, state);
       case "registerConnection": {

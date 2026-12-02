@@ -3,10 +3,11 @@
  * commands. IPC channels and Electron objects remain in the isolated world.
  */
 import { contextBridge, ipcRenderer } from "electron";
+import { validateCatalogInvalidation } from "../shared/catalog.js";
 import type { Result, WorkbenchAPI } from "../shared/contracts.js";
 
 async function invoke<T>(
-  method: keyof WorkbenchAPI,
+  method: Exclude<keyof WorkbenchAPI, "onCatalogInvalidated">,
   args: unknown[],
 ): Promise<Result<T>> {
   try {
@@ -47,6 +48,32 @@ const bridge: WorkbenchAPI = {
   getProject: (...args) => invoke("getProject", args),
   addMember: (...args) => invoke("addMember", args),
   listEvents: (...args) => invoke("listEvents", args),
+  openCatalog: (...args) => invoke("openCatalog", args),
+  closeCatalog: (...args) => invoke("closeCatalog", args),
+  grantCatalogSource: (...args) => invoke("grantCatalogSource", args),
+  revokeCatalogSource: (...args) => invoke("revokeCatalogSource", args),
+  readCatalog: (...args) => invoke("readCatalog", args),
+  onCatalogInvalidated: (listener) => {
+    if (typeof listener !== "function")
+      throw new TypeError("需要通知监听函数。");
+    // Only pass the allowlisted plain DTO. The wrapper never leaks the IPC
+    // event and each returned cleanup removes only this registration.
+    const channel = "workbench:catalog-invalidated";
+    const receive = (_event: unknown, data: unknown) => {
+      const result = validateCatalogInvalidation(data);
+      if (!result.ok) return;
+      try {
+        listener(result.value);
+      } catch {
+        // Renderer callbacks are isolated so one cannot interrupt another
+        // subscriber before the invalidation reaches its own wrapper.
+      }
+    };
+    ipcRenderer.on(channel, receive);
+    return () => {
+      ipcRenderer.removeListener(channel, receive);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld("workbench", bridge);

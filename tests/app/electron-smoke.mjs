@@ -576,12 +576,18 @@ try {
     methods: [
       "addMember",
       "chooseDirectory",
+      "closeCatalog",
       "createProject",
       "getProject",
+      "grantCatalogSource",
       "listConnections",
       "listEvents",
       "listProjects",
+      "onCatalogInvalidated",
+      "openCatalog",
+      "readCatalog",
       "registerConnection",
+      "revokeCatalogSource",
     ],
     types: {
       require: "undefined",
@@ -590,7 +596,9 @@ try {
     },
     popupDenied: true,
   });
-  check("sandboxed Electron window exposes the exact eight browser commands");
+  check(
+    "sandboxed Electron window exposes the exact fourteen browser capabilities",
+  );
   const invalid = await page.evaluate(async () => {
     const extra = await window.workbench.listProjects({
       path: "/synthetic/path",
@@ -726,6 +734,123 @@ try {
   );
   assert.equal(created.ok, true);
   assert.equal(created.value.directoryStatus, "available");
+  const catalog = await page.evaluate(async (projectId) => {
+    let rejectedNonFunction = false;
+    try {
+      window.workbench.onCatalogInvalidated({});
+    } catch {
+      rejectedNonFunction = true;
+    }
+    const notices = [];
+    window.smokeCatalogNotices = notices;
+    const unsubscribe = window.workbench.onCatalogInvalidated(() =>
+      notices.push(["unsubscribed"]),
+    );
+    const throwing = window.workbench.onCatalogInvalidated(() => {
+      throw new Error("synthetic listener failure");
+    });
+    const active = window.workbench.onCatalogInvalidated((...args) =>
+      notices.push(args),
+    );
+    window.smokeCatalogRelease = () => {
+      throwing();
+      active();
+    };
+    unsubscribe();
+    unsubscribe();
+    const opened = await window.workbench.openCatalog({ projectId, n: 1 });
+    const invalid = await window.workbench.openCatalog({ projectId, n: 2 }, {});
+    const wrongToken = await window.workbench.readCatalog({
+      viewId: projectId,
+      source: "claude-code",
+      mode: "refresh",
+    });
+    const requestedNotice = await window.workbench.revokeCatalogSource({
+      viewId: opened.value.viewId,
+      source: "claude-code",
+    });
+    const privateSurface = [
+      typeof window.ipcRenderer,
+      typeof window.workbench.send,
+    ];
+    const closed = await window.workbench.closeCatalog({ n: 2 });
+    return {
+      opened,
+      invalid,
+      wrongToken,
+      rejectedNonFunction,
+      requestedNotice,
+      privateSurface,
+      closed,
+      release: typeof active,
+    };
+  }, created.value.project.id);
+  assert.equal(catalog.opened.ok, true);
+  assert.equal(catalog.rejectedNonFunction, true);
+  assert.equal(catalog.release, "function");
+  assert.deepEqual(catalog.privateSurface, ["undefined", "undefined"]);
+  assert.equal(catalog.invalid.error.code, "VALIDATION_ERROR");
+  assert.equal(catalog.wrongToken.error.code, "FORBIDDEN");
+  assert.equal(catalog.requestedNotice.ok, true);
+  assert.deepEqual(
+    catalog.opened.value.sources.map(({ source, status }) => [source, status]),
+    [
+      ["codex", "unavailable"],
+      ["claude-code", "unavailable"],
+      ["deepseek-harness-desktop", "unavailable"],
+      ["kimi-work", "unavailable"],
+    ],
+  );
+  assert.deepEqual(catalog.closed, { ok: true, value: null });
+  // The isolated harness injects a malformed packet and one valid DTO at
+  // the main-frame transport boundary. This tests the built preload wrapper
+  // without providing any test-only RPC or turning on a vendor source.
+  const validNotice = {
+    viewId: catalog.opened.value.viewId,
+    source: "claude-code",
+    state: {
+      source: "claude-code",
+      status: "ungranted",
+      reason: "capture-locked",
+      revision: 8,
+    },
+  };
+  await running.evaluate(({ BrowserWindow }, notice) => {
+    const frame = BrowserWindow.getAllWindows()[0].webContents.mainFrame;
+    frame.send("workbench:catalog-invalidated", { ...notice, sender: "extra" });
+    frame.send("workbench:catalog-invalidated", notice);
+  }, validNotice);
+  await page.waitForFunction(() => window.smokeCatalogNotices.length > 0);
+  const delivered = await page.evaluate(() => {
+    window.smokeCatalogRelease();
+    const result = window.smokeCatalogNotices;
+    delete window.smokeCatalogNotices;
+    delete window.smokeCatalogRelease;
+    return result;
+  });
+  assert.deepEqual(delivered, [[validNotice]]);
+  const beforeReload = await ask(page, "openCatalog", {
+    projectId: created.value.project.id,
+    n: 3,
+  });
+  assert.equal(beforeReload.ok, true);
+  await page.reload();
+  const staleView = await ask(page, "grantCatalogSource", {
+    viewId: beforeReload.value.viewId,
+    source: "claude-code",
+  });
+  assert.equal(staleView.error.code, "FORBIDDEN");
+  const afterReload = await ask(page, "openCatalog", {
+    projectId: created.value.project.id,
+    n: 1,
+  });
+  assert.equal(afterReload.ok, true);
+  assert.notEqual(afterReload.value.viewId, beforeReload.value.viewId);
+  assert.deepEqual(afterReload.value.sources, beforeReload.value.sources);
+
+  check(
+    "built catalog IPC validates its envelope, projects source availability and preserves the sandbox",
+  );
 
   const duplicate = await page.evaluate(
     (data) => window.workbench.createProject(data),
