@@ -20,7 +20,7 @@ F0 实现了本地连接登记、选择项目目录、指定唯一主 Agent、�
 
 准确命令见[开发协作](../../CONTRIBUTING.md)。Node 24.23.0 使用随 better-sqlite3 13.2.0 发布的本机预构建。macOS arm64 的实测 Node 模块 ABI 为 137，Electron 45.5.0 自带的 Node 24.22.3 为 150，两者均支持 Node-API 10。模块 ABI 数值的差异本身不足以判定 Node-API 模块不兼容。项目仍分别保留 Node 预构建和经校验的 Electron 隔离构建，且以真实 Electron 加载作为门槛。
 
-Playwright 的 Electron 支持为实验性。自动化使用 sandbox，默认隔离进程和测试资料。公开 UI 测试对原生目录选择器提供合成返回值。自然窗口按实际 CSS 内容宽度核对布局，大小受宿主工作区限制。另用测试 renderer 的 1440×900 和 1000×700 CSS 视口分别验证宽、窄布局，证据标注为模拟视口。实际目录选择器及可见界面需另验。测试资料不使用真实项目内容、凭据、供应商会话或用量，上传不含测试数据库或原始 journal。[Playwright Electron 文档](https://playwright.dev/docs/api/class-electron)
+Playwright 的 Electron 支持为实验性。自动化使用 sandbox，默认隔离进程和测试资料。公开 UI 测试对原生目录选择器提供合成返回值。自然窗口分别记录外框、客户端、窗口最小值和宿主工作区。宿主工作区小于原生最小值时，以最小值限制外框。按实际 CSS 内容宽度核对布局，另用测试 renderer 的 1440×900 和 1000×700 CSS 视口分别验证宽、窄布局，证据标注为模拟视口。实际目录选择器及可见界面需另验。测试资料不使用真实项目内容、凭据、供应商会话或用量，上传不含测试数据库或原始 journal。[Playwright Electron 文档](https://playwright.dev/docs/api/class-electron)
 
 发行包、签名、公证、自动更新、其它桌面系统运行及手机端不在 F0 验收范围。
 

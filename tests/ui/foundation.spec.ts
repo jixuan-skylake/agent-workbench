@@ -25,6 +25,7 @@ import {
 } from "playwright";
 import { runReviewChecks, withMemberInspector } from "./foundation-review.ts";
 import { runWorkerRecovery } from "./recovery.spec.ts";
+import { assertNaturalWindowSize } from "./window-size.ts";
 
 const electronPath: string = createRequire(import.meta.url)("electron");
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -336,19 +337,22 @@ async function foundation() {
     ({ BrowserWindow, screen }) => {
       const window = BrowserWindow.getAllWindows()[0];
       const { workAreaSize } = screen.getDisplayMatching(window.getBounds());
-      return { actual: window.getSize(), workAreaSize };
+      return {
+        actual: window.getSize(),
+        minimum: window.getMinimumSize(),
+        content: window.getContentSize(),
+        workAreaSize,
+      };
     },
   );
-  // macOS can constrain the initial frame to its work area, which includes
-  // the real titlebar while renderer measurements only include content.
-  assert.deepEqual(defaultSize.actual, [
-    Math.min(1440, defaultSize.workAreaSize.width),
-    Math.min(960, defaultSize.workAreaSize.height),
-  ]);
   await writeFile(
     join(evidence, "native-window-size.json"),
     JSON.stringify(defaultSize, null, 2) + "\n",
   );
+  assertNaturalWindowSize(defaultSize);
+  // The fresh profile is at default zoom. Only the client area represents the
+  // renderer viewport. The native outer size also includes the title bar.
+  assert.deepEqual(defaultSize.content, [natural.width, natural.height]);
   // Check the real content width against the shipped 1179px collapse
   // breakpoint. The native frame's requested width is only an upper bound.
   assert.equal(natural.inspector, natural.width >= 1180 ? 304 : 0);
