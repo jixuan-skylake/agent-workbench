@@ -1,0 +1,273 @@
+/**
+ * G3 orchestration order and identity decisions with injected steps (P3 R1,
+ * review I1/I2/I3). Nothing real runs: the steps are counters. The point is
+ * that an invalid sample causes zero profile metadata capture, zero evidence
+ * writes and zero launches, and that a visible row only confirms a sample
+ * when its short label is unique among all loaded rows and the trusted main
+ * process confirms the exact full id.
+ */
+import { describe, expect, it } from "vitest";
+import type { CodexProfileCapture } from "../ui/codex-g3-baseline.ts";
+import {
+  decideSample,
+  runCodexG3,
+  type G3Steps,
+} from "../ui/codex-g3-runner.ts";
+
+const sample = {
+  threadId: "019a0000-0000-7000-8000-0000000000c1",
+  updatedAt: "2026-12-03T00:00:00.000Z",
+  archived: "no" as const,
+  kind: "session" as const,
+};
+const bound = {
+  sha256: "b".repeat(64),
+  spec: { projectPath: "/approved/project", samples: [sample] },
+};
+const complete: CodexProfileCapture = {
+  complete: true,
+  problems: [],
+  metadata: {
+    sqlite: [
+      {
+        name: "state_5.sqlite",
+        kind: "file",
+        dev: "1",
+        ino: "2",
+        size: "0",
+        mtimeNs: "0",
+        mode: 0o600,
+      },
+    ],
+    config: null,
+    installationId: null,
+    systemSkills: null,
+    systemSkillEntries: [],
+  },
+};
+
+function steps(overrides: Partial<G3Steps> = {}) {
+  const calls: string[] = [];
+  const base: G3Steps = {
+    readSpec: async () => {
+      calls.push("readSpec");
+      return bound;
+    },
+    capture: async () => {
+      calls.push("capture");
+      return complete;
+    },
+    createEvidence: async () => {
+      calls.push("createEvidence");
+      return {
+        write: async (name) => {
+          calls.push(`write:${name}`);
+        },
+      };
+    },
+    launch: async () => {
+      calls.push("launch");
+      return {
+        construct: async () => ({
+          kind: "g3-candidate",
+          specSha256: bound.sha256,
+        }),
+        observe: async () => {
+          calls.push("observe");
+          return [
+            {
+              prefixRows: 1,
+              mainMatched: true,
+              row: {
+                updatedAt: sample.updatedAt,
+                archived: "no",
+                kind: "session",
+              },
+            },
+          ];
+        },
+        revoke: async () => {
+          calls.push("revoke");
+          return { rows: 0, mainMisses: 1 };
+        },
+        quit: async () => {
+          calls.push("quit");
+          return { exitObserved: true };
+        },
+        cleanup: async () => {
+          calls.push("cleanup");
+        },
+      };
+    },
+  };
+  return { calls, steps: { ...base, ...overrides } };
+}
+
+describe("runCodexG3", () => {
+  it("captures, writes and launches nothing for an invalid sample", async () => {
+    const { calls, steps: s } = steps({
+      readSpec: async () => {
+        calls.push("readSpec");
+        return undefined;
+      },
+    });
+    const report = await runCodexG3("/private/g3.json", s);
+    expect(report.verdict).toBe("NOT RUN");
+    expect(report.reason).toBe("invalid-sample");
+    expect(calls).toEqual(["readSpec"]);
+  });
+
+  it("does not launch when the before baseline is incomplete", async () => {
+    const { calls, steps: s } = steps({
+      capture: async () => {
+        calls.push("capture");
+        return { ...complete, complete: false, problems: ["root-unreadable"] };
+      },
+    });
+    const report = await runCodexG3("/private/g3.json", s);
+    expect(report).toMatchObject({
+      verdict: "NOT RUN",
+      reason: "baseline-incomplete",
+    });
+    expect(calls).not.toContain("launch");
+    expect(calls).toContain("write:before");
+  });
+
+  it("passes only with confirmed samples, a cleared revoke, an observed exit and an unchanged sample", async () => {
+    const { calls, steps: s } = steps();
+    const report = await runCodexG3("/private/g3.json", s);
+    expect(report.verdict).toBe("PASS");
+    expect(report.samples).toEqual(["confirmed"]);
+    expect(calls).toEqual([
+      "readSpec",
+      "createEvidence",
+      "capture",
+      "write:before",
+      "launch",
+      "observe",
+      "revoke",
+      "quit",
+      "capture",
+      "write:after",
+      "readSpec",
+      "write:report",
+    ]);
+  });
+
+  it("refuses a sample changed after binding", async () => {
+    let reads = 0;
+    const { steps: s } = steps({
+      readSpec: async () =>
+        ++reads === 1 ? bound : { ...bound, sha256: "c".repeat(64) },
+    });
+    const report = await runCodexG3("/private/g3.json", s);
+    expect(report.verdict).toBe("FAIL");
+    expect(report.sampleUnchanged).toBe(false);
+  });
+
+  it("refuses a construct bound to other content", async () => {
+    const { calls, steps: s } = steps();
+    const launch = s.launch;
+    s.launch = async (b) => {
+      const session = await launch(b);
+      return {
+        ...session,
+        construct: async () => ({ kind: "off" as const }),
+      };
+    };
+    const report = await runCodexG3("/private/g3.json", s);
+    expect(report).toMatchObject({
+      verdict: "NOT RUN",
+      reason: "construct-mismatch",
+    });
+    expect(calls).not.toContain("observe");
+    expect(calls).toContain("quit");
+  });
+
+  it("keeps the trace and labels the after snapshot when exit is unconfirmed", async () => {
+    const { calls, steps: s } = steps();
+    const launch = s.launch;
+    s.launch = async (b) => {
+      const session = await launch(b);
+      return {
+        ...session,
+        observe: async () => {
+          throw new Error("ui");
+        },
+        quit: async () => ({ exitObserved: false }),
+      };
+    };
+    const report = await runCodexG3("/private/g3.json", s);
+    expect(report.verdict).toBe("UNKNOWN");
+    expect(report.appExitObserved).toBe(false);
+    expect(report.trace).toContain("observe-error");
+    expect(calls).toContain("cleanup");
+    expect(calls).toContain("write:after");
+  });
+
+  it("does not pass when revoke leaves rows or main still matches", async () => {
+    const { steps: s } = steps();
+    const launch = s.launch;
+    s.launch = async (b) => ({
+      ...(await launch(b)),
+      revoke: async () => ({ rows: 1, mainMisses: 0 }),
+    });
+    expect((await runCodexG3("/private/g3.json", s)).verdict).toBe("FAIL");
+  });
+
+  it("is UNKNOWN when the after baseline is incomplete", async () => {
+    let captures = 0;
+    const { steps: s } = steps({
+      capture: async () =>
+        ++captures === 1
+          ? complete
+          : { ...complete, complete: false, problems: ["skills-unreadable"] },
+    });
+    expect((await runCodexG3("/private/g3.json", s)).verdict).toBe("UNKNOWN");
+  });
+});
+
+describe("decideSample", () => {
+  const row = { updatedAt: sample.updatedAt, archived: "no", kind: "session" };
+
+  it("confirms only a unique short label that main confirms by full id", () => {
+    expect(
+      decideSample({ prefixRows: 1, mainMatched: true, row }, sample),
+    ).toBe("confirmed");
+  });
+
+  it("never confirms attributes through a same-prefix collision", () => {
+    // Another full id shares the label prefix: attributes stay unconfirmed
+    // even if one of the rows has the expected attributes.
+    expect(decideSample({ prefixRows: 2, mainMatched: true }, sample)).toBe(
+      "ambiguous-prefix",
+    );
+    expect(decideSample({ prefixRows: 2, mainMatched: false }, sample)).toBe(
+      "ambiguous-prefix",
+    );
+  });
+
+  it("distinguishes a missing target, a same-prefix stand-in and other attributes", () => {
+    expect(decideSample({ prefixRows: 0, mainMatched: false }, sample)).toBe(
+      "missing",
+    );
+    // Only a different thread with the same prefix is visible.
+    expect(
+      decideSample({ prefixRows: 1, mainMatched: false, row }, sample),
+    ).toBe("not-published");
+    expect(
+      decideSample(
+        {
+          prefixRows: 1,
+          mainMatched: true,
+          row: { ...row, archived: "yes" },
+        },
+        sample,
+      ),
+    ).toBe("attributes-mismatch");
+    // Main says published but no visible row: inconsistent, never confirmed.
+    expect(decideSample({ prefixRows: 0, mainMatched: true }, sample)).toBe(
+      "inconsistent",
+    );
+  });
+});

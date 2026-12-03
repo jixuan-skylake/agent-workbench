@@ -8,19 +8,32 @@
  *     the Codex client exists only for the Quit barrier, stays disabled and is
  *     not wired into the bridge, so Codex shows a fixed "disabled" state and
  *     no process, profile lookup or consent can happen.
- *   - "synthetic" (G2 tests only): a frozen owned fake helper inside the
- *     test's private area, run with process.execPath. Its identity checks are
- *     faked on purpose, which is why the construct is reachable only inside
- *     the strict gate below and never from a renderer or IPC.
+ *   - "synthetic" (G2 tests only): the frozen P3 fake helper, run with
+ *     process.execPath inside a dedicated private test area. Component
+ *     identity is faked on purpose, which is why this construct is reachable
+ *     only inside the strict gate below and never from a renderer or IPC.
  *   - "g3-candidate" (prepared, reviewed G3 entry; never run by this package):
  *     the real pinned component and default profile with the unchanged
  *     identity gate (an UNKNOWN old-image guard still refuses), restricted to
- *     the single project named by a strict private sample file, and every
- *     grant still needs the native "allow this time" answer.
- * - The strict gate is: not packaged, NODE_ENV=test, an absolute dedicated
- *   test userData, and exactly one construct flag with an absolute canonical
- *   path. Any doubt yields "off". Nothing here accepts a profile, command or
- *   binary path from the renderer, IPC or the sample file.
+ *     the single project named by the private sample file that the runner
+ *     bound by SHA-256, and every grant still needs the native answer.
+ * - The strict gate is: not packaged, NODE_ENV=test, exactly one test userData
+ *   argument naming the absolute dedicated userData, and exactly one construct
+ *   (synthetic: one fixture flag; G3: one sample flag plus one SHA-256 flag).
+ *   Any doubt yields "off". Nothing here accepts a profile, command, script or
+ *   binary path from the renderer, IPC, the fixture or the sample file.
+ * - Synthetic trust (P3 R1, review I4): the area is the userData's parent and
+ *   must be an owner-only (0700) canonical real directory of the current uid,
+ *   not "/" or the home directory, holding the 0700 userData and the 0600
+ *   fixture directly. That proves "private to this user and not shared", not
+ *   that no other process of the same user could write it. The code that
+ *   runs is not named by the fixture: main reads the repository's frozen
+ *   helper, requires its pinned SHA-256 and hands those exact bytes to Node
+ *   with -e, so replacing the file afterwards changes nothing that runs.
+ * - Owned exit evidence (review I5): the synthetic launcher appends the
+ *   parent's own spawn and real `exit` events to a journal in the area. The
+ *   listener is attached before the client's, so an exit is journaled before
+ *   the client can treat the child as gone. No process table is consulted.
  * - The consent wording for the Codex-only native sheet lives here so the
  *   approved disclosures can be asserted word by word.
  * - closeOwnedCatalogProcesses composes the existing two-utility barrier with
@@ -28,8 +41,10 @@
  *   actually exited; the Claude module is reused unchanged.
  */
 import { spawn as nodeSpawn } from "node:child_process";
-import { constants } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, normalize } from "node:path";
 import type {
   CodexBoundScope,
@@ -43,28 +58,37 @@ import {
   type CodexComponent,
   type CodexSystem,
 } from "../catalog/codex-binary.js";
-import {
-  isCatalogTimestamp,
-  isCatalogUuid,
-  type CatalogFailureReason,
-} from "../shared/catalog.js";
+import type { CatalogFailureReason } from "../shared/catalog.js";
 import type { Result } from "../shared/contracts.js";
 import type { CodexCatalogSourceAdapter } from "./catalog-ports.js";
 import { closeCatalogUtilities } from "./claude-catalog-client.js";
 import type { CodexClientOptions } from "./codex-catalog-client.js";
 
-/** Value: absolute path of the synthetic fixture JSON inside the test area. */
+/** main's existing test userData argument (value: absolute directory). */
+export const TEST_USER_DATA_FLAG = "--workbench-test-user-data=";
+/** Value: absolute path of the 0600 synthetic fixture JSON in the area. */
 export const CODEX_SYNTHETIC_FLAG = "--workbench-test-codex-synthetic=";
-/** Value: absolute path of the private G3 sample file (owner-only 0600). */
+/** Value: absolute path of the private G3 sample file (exactly 0600). */
 export const CODEX_G3_SPEC_FLAG = "--workbench-test-codex-g3-spec=";
+/** Value: lowercase SHA-256 of the sample bytes the runner validated. */
+export const CODEX_G3_SHA256_FLAG = "--workbench-test-codex-g3-sha256=";
 
-/** Largest private JSON file read by either construct. */
-const maxPrivateJsonBytes = 4096;
+/**
+ * SHA-256 of tests/fixtures/fake-codex-catalog-helper.mjs. The synthetic
+ * construct runs only bytes with exactly this hash; a unit test keeps the
+ * value equal to the file.
+ */
+export const SYNTHETIC_HELPER_SHA256 =
+  "628ec6a9c63787557e7737bb4facf9071805f5944df3bdf93d857647556a0b60";
+
+const maxFixtureBytes = 4096;
+const maxHelperBytes = 64 * 1024;
+const sha256Pattern = /^[0-9a-f]{64}$/;
 
 export type CodexCatalogMode =
   | { kind: "off" }
-  | { kind: "synthetic"; fixturePath: string; area: string }
-  | { kind: "g3-candidate"; specPath: string };
+  | { kind: "synthetic"; fixturePath: string; area: string; userData: string }
+  | { kind: "g3-candidate"; specPath: string; specSha256: string };
 
 const off: CodexCatalogMode = Object.freeze({ kind: "off" });
 
@@ -84,8 +108,9 @@ function strictlyInside(child: string, parent: string): boolean {
 
 /**
  * Select the construct. `testUserData` is the value main parsed only for
- * unpackaged NODE_ENV=test launches; the other gate inputs are re-checked
- * here so a caller mistake still fails closed.
+ * unpackaged NODE_ENV=test launches; the gate inputs are re-checked here and
+ * the raw argv must carry exactly one userData argument with that value, so
+ * a second, ignored userData argument cannot sit beside the one main used.
  */
 export function selectCodexCatalogMode(input: {
   isPackaged: boolean;
@@ -94,42 +119,90 @@ export function selectCodexCatalogMode(input: {
   argv: readonly string[];
 }): CodexCatalogMode {
   const { isPackaged, nodeEnv, testUserData, argv } = input;
-  if (
-    isPackaged ||
-    nodeEnv !== "test" ||
-    testUserData === undefined ||
-    !isPlainAbsolute(testUserData)
-  )
-    return off;
   const values = (prefix: string) =>
     argv
       .filter((arg) => arg.startsWith(prefix))
       .map((arg) => arg.slice(prefix.length));
+  const userDataArgs = values(TEST_USER_DATA_FLAG);
+  if (
+    isPackaged ||
+    nodeEnv !== "test" ||
+    testUserData === undefined ||
+    !isPlainAbsolute(testUserData) ||
+    userDataArgs.length !== 1 ||
+    userDataArgs[0] !== testUserData
+  )
+    return off;
   const synthetic = values(CODEX_SYNTHETIC_FLAG);
-  const g3 = values(CODEX_G3_SPEC_FLAG);
-  if (synthetic.length + g3.length !== 1) return off;
-  if (synthetic.length === 1) {
-    // The fixture must live in the runner's private area: the parent of the
-    // dedicated userData, which the runner created for this launch only.
+  const spec = values(CODEX_G3_SPEC_FLAG);
+  const sha = values(CODEX_G3_SHA256_FLAG);
+  if (synthetic.length === 1 && spec.length === 0 && sha.length === 0) {
+    // The fixture sits directly in the area (the userData's parent).
     const area = dirname(testUserData);
     const fixturePath = synthetic[0]!;
     return isPlainAbsolute(fixturePath) &&
       area !== "/" &&
-      strictlyInside(fixturePath, area)
-      ? { kind: "synthetic", fixturePath, area }
+      dirname(fixturePath) === area
+      ? { kind: "synthetic", fixturePath, area, userData: testUserData }
       : off;
   }
-  const specPath = g3[0]!;
-  return isPlainAbsolute(specPath) ? { kind: "g3-candidate", specPath } : off;
+  if (synthetic.length === 0 && spec.length === 1 && sha.length === 1) {
+    const specPath = spec[0]!;
+    const specSha256 = sha[0]!;
+    return isPlainAbsolute(specPath) && sha256Pattern.test(specSha256)
+      ? { kind: "g3-candidate", specPath, specSha256 }
+      : off;
+  }
+  return off;
+}
+
+/** A real (non-link) directory of the current uid, exactly 0700, canonical. */
+async function privateDirectory(path: string): Promise<boolean> {
+  try {
+    const metadata = await lstat(path);
+    return (
+      metadata.isDirectory() &&
+      !metadata.isSymbolicLink() &&
+      metadata.uid === process.getuid?.() &&
+      (metadata.mode & 0o7777) === 0o700 &&
+      (await realpath(path)) === path
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
- * Read a small owner-only JSON file without following a symlink. Returns
- * undefined (never an error text, path or content) for any doubt: not a
- * regular file, another owner, group/other permission bits, oversize, a file
- * growing after stat, or invalid JSON.
+ * The synthetic area must be private to this user and dedicated to this run:
+ * an owner-only canonical directory that is not "/" or the home directory,
+ * with the owner-only userData as its direct child. Linked, shared or loosely
+ * permitted directories are refused before any fixture is read.
  */
-async function readPrivateJson(path: string): Promise<unknown> {
+export async function verifySyntheticArea(
+  mode: Extract<CodexCatalogMode, { kind: "synthetic" }>,
+): Promise<boolean> {
+  const { area, userData } = mode;
+  if (!isPlainAbsolute(area) || dirname(userData) !== area) return false;
+  let home: string | undefined;
+  try {
+    home = await realpath(homedir());
+  } catch {
+    home = undefined;
+  }
+  if (area === homedir() || area === home) return false;
+  return (await privateDirectory(area)) && (await privateDirectory(userData));
+}
+
+/**
+ * Read a small owner-only (exactly 0600) regular file without following a
+ * link. Returns the bytes or undefined (never an error text, path or content)
+ * for any doubt, including growth after stat.
+ */
+async function readPrivateBytes(
+  path: string,
+  limit: number,
+  exactMode: boolean,
+): Promise<Buffer | undefined> {
   try {
     const file = await open(
       path,
@@ -140,14 +213,13 @@ async function readPrivateJson(path: string): Promise<unknown> {
       if (
         !metadata.isFile() ||
         metadata.uid !== process.getuid?.() ||
-        (metadata.mode & 0o077) !== 0 ||
-        metadata.size > maxPrivateJsonBytes
+        (exactMode && (metadata.mode & 0o7777) !== 0o600) ||
+        metadata.size > limit
       )
         return undefined;
-      const bytes = Buffer.alloc(maxPrivateJsonBytes + 1);
+      const bytes = Buffer.alloc(limit + 1);
       const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-      if (bytesRead > maxPrivateJsonBytes) return undefined;
-      return JSON.parse(bytes.subarray(0, bytesRead).toString("utf8"));
+      return bytesRead > limit ? undefined : bytes.subarray(0, bytesRead);
     } finally {
       await file.close();
     }
@@ -181,142 +253,118 @@ async function canonical(value: unknown): Promise<string | undefined> {
   }
 }
 
-/** One independently obtained native sample the G3 runner compares. */
-export interface CodexG3Sample {
-  threadId: string;
-  updatedAt: string;
-  archived: "yes" | "no";
-  kind: "session" | "fork" | "child" | "unknown";
-}
-
-export interface CodexG3Spec {
-  /** The one approved project; other projects are refused in this construct. */
-  projectPath: string;
-  samples: CodexG3Sample[];
-}
-
-const g3Kinds = ["session", "fork", "child", "unknown"] as const;
-
-/**
- * The private G3 sample contract (owner-only 0600, at most 4 KiB). It carries
- * only the approved project and independently obtained samples. It has no
- * approval, profile, binary, command or signature field: those are fixed by
- * the product, and approval happens only in the native sheet. Unknown keys
- * reject the whole file.
- */
-export async function readCodexG3Spec(
-  path: string,
-): Promise<CodexG3Spec | undefined> {
-  const record = exactRecord(await readPrivateJson(path), [
-    "format",
-    "version",
-    "projectPath",
-    "samples",
-  ]);
-  if (
-    !record ||
-    record.format !== "agent-workbench-codex-g3-sample" ||
-    record.version !== 1 ||
-    !Array.isArray(record.samples) ||
-    record.samples.length < 1 ||
-    record.samples.length > 8
-  )
-    return undefined;
-  const projectPath = await canonical(record.projectPath);
-  if (!projectPath) return undefined;
-  const samples: CodexG3Sample[] = [];
-  for (const entry of record.samples as unknown[]) {
-    const sample = exactRecord(entry, [
-      "threadId",
-      "updatedAt",
-      "archived",
-      "kind",
-    ]);
-    if (
-      !sample ||
-      !isCatalogUuid(sample.threadId) ||
-      !isCatalogTimestamp(sample.updatedAt) ||
-      (sample.archived !== "yes" && sample.archived !== "no") ||
-      !g3Kinds.some((kind) => kind === sample.kind)
-    )
-      return undefined;
-    samples.push({
-      threadId: sample.threadId as string,
-      updatedAt: sample.updatedAt as string,
-      archived: sample.archived,
-      kind: sample.kind as CodexG3Sample["kind"],
-    });
-  }
-  return { projectPath, samples };
-}
-
 /** Validated synthetic fixture: every path canonical and inside the area. */
 export interface SyntheticCodexFixture {
   home: string;
   appRoot: string;
   executable: string;
-  helperScript: string;
   executableSize: bigint;
 }
 
 /**
- * Read the runner's fixture file ({home, appRoot, executable, helperScript}).
- * All four must be canonical, distinct and strictly inside the private test
- * area, so neither the real home, the official component nor a repository
- * script can be named. The fake executable is a plain file whose size the
- * synthetic component records; it is never executed.
+ * Read the runner's fixture file: exactly 0600, exactly {home, appRoot,
+ * executable}. All three must be canonical, distinct and strictly inside the
+ * area; home is a directory other than the userData; the fake executable is
+ * a plain file whose size the synthetic component records and which is never
+ * executed. No script or command can be named here (review I4).
  */
 export async function readSyntheticCodexFixture(
   mode: Extract<CodexCatalogMode, { kind: "synthetic" }>,
 ): Promise<SyntheticCodexFixture | undefined> {
-  const record = exactRecord(await readPrivateJson(mode.fixturePath), [
-    "home",
-    "appRoot",
-    "executable",
-    "helperScript",
-  ]);
+  const bytes = await readPrivateBytes(mode.fixturePath, maxFixtureBytes, true);
+  if (!bytes) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+  const record = exactRecord(parsed, ["home", "appRoot", "executable"]);
   if (!record) return undefined;
   const area = await canonical(mode.area);
   const home = await canonical(record.home);
   const appRoot = await canonical(record.appRoot);
   const executable = await canonical(record.executable);
-  const helperScript = await canonical(record.helperScript);
-  if (!area || !home || !appRoot || !executable || !helperScript)
-    return undefined;
-  const paths = [home, appRoot, executable, helperScript];
+  if (!area || !home || !appRoot || !executable) return undefined;
+  const paths = [home, appRoot, executable];
   if (
     !paths.every((path) => strictlyInside(path, area)) ||
     new Set(paths).size !== paths.length ||
+    home === mode.userData ||
+    strictlyInside(home, mode.userData) ||
     !strictlyInside(executable, appRoot)
   )
     return undefined;
   try {
+    const homeStat = await lstat(home);
     const metadata = await lstat(executable, { bigint: true });
-    const script = await lstat(helperScript);
-    if (!metadata.isFile() || !script.isFile()) return undefined;
-    return {
-      home,
-      appRoot,
-      executable,
-      helperScript,
-      executableSize: metadata.size,
-    };
+    if (!homeStat.isDirectory() || !metadata.isFile()) return undefined;
+    return { home, appRoot, executable, executableSize: metadata.size };
   } catch {
     return undefined;
   }
 }
 
 /**
+ * Load the frozen helper's source: a regular non-link file of the current
+ * uid, at most 64 KiB, valid UTF-8, whose exact bytes hash to
+ * SYNTHETIC_HELPER_SHA256. The returned string is what will run.
+ */
+export async function loadFrozenSyntheticHelper(
+  path: string,
+): Promise<string | undefined> {
+  if (!isPlainAbsolute(path)) return undefined;
+  const bytes = await readPrivateBytes(path, maxHelperBytes, false);
+  if (!bytes) return undefined;
+  if (
+    createHash("sha256").update(bytes).digest("hex") !== SYNTHETIC_HELPER_SHA256
+  )
+    return undefined;
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+/** One line of the owned-children journal (see codex-owned-journal.ts). */
+type JournalEntry =
+  | { event: "construct"; run: string }
+  | {
+      event: "spawn";
+      run: string;
+      seq: number;
+      launch: "preflight" | "server";
+      pid: number | null;
+    }
+  | {
+      event: "exit";
+      run: string;
+      seq: number;
+      code: number | null;
+      signal: string | null;
+    }
+  | { event: "spawn-error"; run: string; seq: number };
+
+/**
  * Client options for the synthetic construct. The component keeps the pinned
  * version and team but points at the fake file; hash, signature and process
  * samples are fixed fakes. The launcher refuses any file other than that fake
- * and always runs the owned helper script with process.execPath (Electron in
- * node mode), with the client's whitelisted environment plus only the
- * run-as-node switch. No shell, no PATH lookup, never the official binary.
+ * and always runs the verified helper source with process.execPath (Electron
+ * in node mode) via -e, with the client's whitelisted environment plus only
+ * the run-as-node switch. No shell, no PATH lookup, never the official binary.
+ * Each spawn and the parent's own exit (or spawn error) event is journaled.
+ * A journal write failure is swallowed: the missing line then makes the
+ * acceptance fail closed instead of crashing main.
  */
 export function syntheticCodexClientOptions(
   fixture: SyntheticCodexFixture,
-  base: { clientVersion: string; workRoot: string },
+  base: {
+    clientVersion: string;
+    workRoot: string;
+    helperSource: string;
+    journalPath: string;
+  },
 ): CodexClientOptions {
   const digest = "0".repeat(64);
   const component: CodexComponent = Object.freeze({
@@ -340,6 +388,18 @@ export function syntheticCodexClientOptions(
       { pid: 1, startedAtSeconds: 0, comm: "/sbin/launchd" },
     ],
   };
+  const run = randomUUID();
+  let seq = 0;
+  const journal = (entry: JournalEntry) => {
+    try {
+      appendFileSync(base.journalPath, `${JSON.stringify(entry)}\n`, {
+        mode: 0o600,
+      });
+    } catch {
+      // See above: absence of evidence fails the acceptance, not main.
+    }
+  };
+  journal({ event: "construct", run });
   return {
     enabled: true,
     clientVersion: base.clientVersion,
@@ -350,13 +410,37 @@ export function syntheticCodexClientOptions(
     spawn: (file, args, options) => {
       if (file !== fixture.executable)
         throw new Error("Only the synthetic fixture can be started.");
-      return nodeSpawn(process.execPath, [fixture.helperScript, ...args], {
-        cwd: options.cwd,
-        env: { ...options.env, ELECTRON_RUN_AS_NODE: "1" },
-        stdio: "pipe",
-        shell: false,
-        detached: false,
+      const child = nodeSpawn(
+        process.execPath,
+        ["--input-type=module", "-e", base.helperSource, "--", ...args],
+        {
+          cwd: options.cwd,
+          env: { ...options.env, ELECTRON_RUN_AS_NODE: "1" },
+          stdio: "pipe",
+          shell: false,
+          detached: false,
+        },
+      );
+      const id = ++seq;
+      journal({
+        event: "spawn",
+        run,
+        seq: id,
+        launch: args.includes("--print-startup-config")
+          ? "preflight"
+          : "server",
+        pid: child.pid ?? null,
       });
+      // Attached before the client's own listeners, so the journal line is
+      // written before the client can release admission on this exit.
+      child.once("exit", (code, signal) =>
+        journal({ event: "exit", run, seq: id, code, signal }),
+      );
+      child.once("error", () => {
+        if (child.pid === undefined)
+          journal({ event: "spawn-error", run, seq: id });
+      });
+      return child;
     },
   };
 }

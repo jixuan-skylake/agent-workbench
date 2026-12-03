@@ -40,6 +40,10 @@ type Observation = {
   observedAt: string | null;
   continuation: string | null;
   selected: string | null;
+  /** A loaded parent of this source that a locate found hidden by the
+   * filter. Part of the observation, so it is cleared with it (invalidation,
+   * lock, refresh, revoke, a new view) and never by another source. */
+  hiddenParent: string | null;
   error: string;
 };
 type ObservationEvent =
@@ -56,7 +60,8 @@ type ObservationEvent =
   | { type: "invalidate"; state: SourceState }
   | { type: "error"; intent: number; error: WorkbenchError }
   | { type: "select"; key: string }
-  | { type: "locate"; key: string };
+  | { type: "locate"; key: string }
+  | { type: "locate-hidden"; key: string };
 
 export function emptyObservation(state: SourceState): Observation {
   return {
@@ -70,6 +75,7 @@ export function emptyObservation(state: SourceState): Observation {
     observedAt: null,
     continuation: null,
     selected: null,
+    hiddenParent: null,
     error: "",
   };
 }
@@ -213,7 +219,12 @@ export function reduceObservation(
       // Jumping to a loaded parent selects it and never toggles it off. A key
       // that is not a loaded row of this source changes nothing.
       return observation.rows.some(({ key }) => key === event.key)
-        ? { ...observation, selected: event.key }
+        ? { ...observation, selected: event.key, hiddenParent: null }
+        : observation;
+    case "locate-hidden":
+      // Only a parent that is a loaded row of this observation is hinted.
+      return observation.rows.some(({ key }) => key === event.key)
+        ? { ...observation, hiddenParent: event.key }
         : observation;
   }
 }
@@ -343,11 +354,6 @@ export function SessionCatalog({
   const [view, setView] = useState<View | null>(null);
   const [openError, setOpenError] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
-  // A located parent hidden by the current filter is reported, not selected
-  // invisibly. The hint names its view and source and clears on any change.
-  const [hint, setHint] = useState<{ viewId: string; source: Source } | null>(
-    null,
-  );
   const rowButtons = useRef(new Map<string, HTMLButtonElement>());
 
   function publish(next: View) {
@@ -448,8 +454,6 @@ export function SessionCatalog({
       type: allow ? "grant-start" : "revoke-start",
     });
     if (!next) return;
-    // The rows a hint referred to are gone with this grant change.
-    setHint(null);
     const { intent } = next;
     const target = { viewId: active.id, source };
     if (allow) {
@@ -483,7 +487,6 @@ export function SessionCatalog({
     if (mode === "next" && continuation === null) return;
     const next = apply(active, source, { type: "read-start", mode });
     if (!next) return;
-    if (mode === "refresh") setHint(null);
     const { intent } = next;
     const target = { viewId: active.id, source };
     const result = await api.readCatalog(
@@ -507,10 +510,11 @@ export function SessionCatalog({
     const parent = latest?.rows.find(({ key }) => key === parentKey);
     if (!parent) return;
     if (filter !== "all" && parent.archived !== filter) {
-      setHint({ viewId: active.id, source });
+      // Report it instead of selecting an invisible row (bound to this view
+      // and source by apply's guards, cleared with this observation).
+      apply(active, source, { type: "locate-hidden", key: parentKey });
       return;
     }
-    setHint(null);
     // Commit the selection before moving focus to the exact parent button.
     flushSync(() => apply(active, source, { type: "locate", key: parentKey }));
     const button = rowButtons.current.get(parentKey);
@@ -606,11 +610,17 @@ export function SessionCatalog({
                     {observation.error}
                   </p>
                 )}
-                {hint?.viewId === view.id && hint.source === source && (
-                  <p className="catalog-note" role="status">
-                    父会话已加载，但被当前筛选隐藏。切换到“全部”后可定位。
-                  </p>
-                )}
+                {observation.hiddenParent !== null &&
+                  rows.some(
+                    ({ key, archived }) =>
+                      key === observation.hiddenParent &&
+                      filter !== "all" &&
+                      archived !== filter,
+                  ) && (
+                    <p className="catalog-note" role="status">
+                      父会话已加载，但被当前筛选隐藏。切换到“全部”后可定位。
+                    </p>
+                  )}
                 {coverage && (
                   <div className="catalog-observation">
                     <div className="catalog-observation-head">
@@ -641,10 +651,9 @@ export function SessionCatalog({
                           筛选已加载记录
                           <select
                             value={filter}
-                            onChange={(event) => {
-                              setHint(null);
-                              setFilter(event.currentTarget.value as Filter);
-                            }}
+                            onChange={(event) =>
+                              setFilter(event.currentTarget.value as Filter)
+                            }
                           >
                             <option value="all">全部</option>
                             <option value="yes">已归档</option>

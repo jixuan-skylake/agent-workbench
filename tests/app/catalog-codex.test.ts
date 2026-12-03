@@ -1142,3 +1142,39 @@ describe("exact Codex session invalidation (P2)", () => {
     expect(page.state.status).toBe("partial");
   });
 });
+
+describe("trusted full-id match (P3 R1, G3 exact identity)", () => {
+  it("confirms only a Codex thread published in the current snapshot", async () => {
+    const parent = id(1);
+    const first = id(2);
+    const second = id(3);
+    const f = fixture([
+      ok(cursorPage([child(first, parent), session(second)], "c1")),
+      ok(cursorPage([], null)),
+    ]);
+    const { codex } = await f.grant();
+    const match = (uuid: string, owner = f.owner, source = "codex") =>
+      f.catalog.matchPublishedRoot(owner, codex.viewId, source, uuid);
+    const miss = { matched: false, count: 0 };
+    const hit = { matched: true, count: 1 };
+    expect(match(first)).toEqual(miss);
+    const page = value(await f.refresh(codex));
+    expect(match(first)).toEqual(hit);
+    expect(match(second.toUpperCase())).toEqual(hit);
+    // A parent only reserved for a later page is not a published thread.
+    expect(match(parent)).toEqual(miss);
+    expect(match(id(99))).toEqual(miss);
+    expect(match(first.slice(0, 8))).toEqual(miss);
+    expect(match(first, Symbol())).toEqual(miss);
+    // The Codex snapshot never answers for another source.
+    expect(match(first, f.owner, "claude-code")).toEqual(miss);
+    // While the next page is pending there is no settled publication.
+    const pending = f.next(codex, page);
+    expect(match(first)).toEqual(miss);
+    value(await pending);
+    expect(match(first)).toEqual(hit);
+    value(await f.catalog.revoke(f.owner, codex));
+    expect(match(first)).toEqual(miss);
+    expect(match(second)).toEqual(miss);
+  });
+});

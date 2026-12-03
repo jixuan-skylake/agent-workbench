@@ -847,6 +847,13 @@ export class Catalog {
   /** The trusted host can compare one UUID against a completed publication.
    * The map is populated only after post-read verification. This synchronous
    * lookup never touches the source or measures the total size of the page.
+   *
+   * Claude and (P3 R1, for the G3 exact-identity check) Codex are answered
+   * from the same rootKeys map of the current settled snapshot. For Codex it
+   * holds only threads published as rows; a parent key merely reserved for a
+   * later page lives in the walk state and never matches. Only a boolean and
+   * a 0/1 count leave this method: no key, row or vendor id. Callers are the
+   * main-only test hook behind the existing unpackaged/test/userData gate.
    */
   matchPublishedRoot(
     owner: symbol,
@@ -855,13 +862,13 @@ export class Catalog {
     expectedUuid: unknown,
   ): CatalogRootMatch {
     if (
-      source !== claude ||
+      (source !== claude && source !== codex) ||
       !isCatalogUuid(viewId) ||
       !isCatalogUuid(expectedUuid)
     )
       return { matched: false, count: 0 };
     const runtime = this.#view(owner, viewId.toLowerCase())?.sources.get(
-      claude,
+      source,
     );
     const matched =
       !!runtime?.scope &&

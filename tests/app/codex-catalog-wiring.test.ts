@@ -492,3 +492,28 @@ it("binds the Codex adapter to the trusted client methods only (P2)", async () =
     "verifyScope",
   ]);
 });
+
+it("lets the main-only test hook confirm a published Codex full id (P3 R1)", async () => {
+  const b = start({
+    codex: true,
+    confirmCodex: async () => "approved",
+  });
+  const { codex } = await open(b);
+  value(await b.invoke("grantCatalogSource", event(win), codex));
+  const miss = { matched: false, count: 0 };
+  const match = (uuid: string, source = "codex") =>
+    b.matchCatalogRootForTest(win, codex.viewId, source, uuid);
+  expect(match(thread)).toEqual(miss);
+  value(
+    await b.invoke("readCatalog", event(win), { ...codex, mode: "refresh" }),
+  );
+  expect(match(thread)).toEqual({ matched: true, count: 1 });
+  // The reserved parent and other sources never match.
+  expect(match(parentThread)).toEqual(miss);
+  expect(match(thread, "claude-code")).toEqual(miss);
+  // A capture lock seals the hook as it seals the source.
+  b.setCatalogCaptureLock("codex", true);
+  expect(match(thread)).toEqual(miss);
+  b.setCatalogCaptureLock("codex", false);
+  expect(match(thread)).toEqual(miss);
+});

@@ -8,9 +8,10 @@
  * builds it disabled (realProfileApproved is false) and does not wire it into
  * the bridge, so Codex is shown as "disabled" and nothing is inspected or
  * started; it still joins the Quit barrier. Only the strict test gate in
- * codex-catalog-mode.ts can select the synthetic G2 construct or the prepared
- * G3 candidate; a renderer or IPC can never choose a profile, command or
- * binary. Codex consent uses its own native sheet, a lost Codex reader clears
+ * codex-catalog-mode.ts can select the synthetic G2 construct (dedicated
+ * private area, frozen helper bytes, owned spawn/exit journal) or the
+ * prepared G3 candidate (sample bound by the runner's SHA-256); a renderer,
+ * IPC, fixture or sample file can never choose a profile, command or binary. Codex consent uses its own native sheet, a lost Codex reader clears
  * only its own grant, and Quit completes only after every owned process
  * (coordinator, Claude utility, Codex helper) has actually exited.
  */
@@ -33,14 +34,17 @@ import {
 } from "./catalog-ports.js";
 import { CodexCatalogClient } from "./codex-catalog-client.js";
 import {
+  TEST_USER_DATA_FLAG,
   closeOwnedCatalogProcesses,
   codexConsentOptions,
-  readCodexG3Spec,
+  loadFrozenSyntheticHelper,
   readSyntheticCodexFixture,
   restrictCodexAdapterToProject,
   selectCodexCatalogMode,
   syntheticCodexClientOptions,
+  verifySyntheticArea,
 } from "./codex-catalog-mode.js";
+import { readCodexG3Spec } from "./codex-g3-sample.js";
 import { CoordinatorClient } from "./coordinator-client.js";
 import { DirectoryLeases } from "./directories.js";
 import { loadRendererResources } from "./resources.js";
@@ -51,7 +55,7 @@ const devURL = "http://127.0.0.1:5173/";
 const useDevServer =
   !app.isPackaged && process.argv.includes(`--workbench-dev-url=${devURL}`);
 const testMode = !app.isPackaged && process.env.NODE_ENV === "test";
-const testUserDataPrefix = "--workbench-test-user-data=";
+const testUserDataPrefix = TEST_USER_DATA_FLAG;
 const testUserData = testMode
   ? process.argv
       .find((arg) => arg.startsWith(testUserDataPrefix))
@@ -230,11 +234,17 @@ function createWindow(bridge: WorkbenchBridge, entryURL: string): void {
 async function createCodexCatalog(userData: string): Promise<{
   client: CodexCatalogClient;
   adapter?: CodexCatalogSourceAdapter;
+  /** Test-gated construct marker: kind and, for G3, the bound sample hash. */
+  construct: {
+    kind: "off" | "synthetic" | "g3-candidate" | "production";
+    specSha256?: string;
+  };
 }> {
   const clientVersion = app.getVersion();
   const workRoot = join(userData, "codex-catalog");
   const disabled = () => ({
     client: new CodexCatalogClient({ enabled: false, clientVersion, workRoot }),
+    construct: { kind: "off" as const },
   });
   // The client re-checks owner and 0700 before every launch.
   const prepareWorkRoot = () =>
@@ -243,18 +253,38 @@ async function createCodexCatalog(userData: string): Promise<{
       (error: NodeJS.ErrnoException) => error.code === "EEXIST",
     );
   if (codexMode.kind === "synthetic") {
+    // Dedicated private area first; the helper is read from this unpackaged
+    // checkout and must match its pinned hash. Its verified bytes run.
+    if (!(await verifySyntheticArea(codexMode))) return disabled();
     const fixture = await readSyntheticCodexFixture(codexMode);
-    if (!fixture || !(await prepareWorkRoot())) return disabled();
-    const client = new CodexCatalogClient(
-      syntheticCodexClientOptions(fixture, { clientVersion, workRoot }),
+    const helperSource = await loadFrozenSyntheticHelper(
+      join(__dirname, "../../tests/fixtures/fake-codex-catalog-helper.mjs"),
     );
-    return { client, adapter: createCodexSourceAdapter(client) };
+    if (!fixture || !helperSource || !(await prepareWorkRoot()))
+      return disabled();
+    const client = new CodexCatalogClient(
+      syntheticCodexClientOptions(fixture, {
+        clientVersion,
+        workRoot,
+        helperSource,
+        journalPath: join(codexMode.area, "codex-owned-children.jsonl"),
+      }),
+    );
+    return {
+      client,
+      adapter: createCodexSourceAdapter(client),
+      construct: { kind: "synthetic" },
+    };
   }
   if (codexMode.kind === "g3-candidate") {
     // Real pinned component, default profile and unchanged identity gate,
-    // restricted to the spec's single project; consent stays native.
-    const spec = await readCodexG3Spec(codexMode.specPath);
-    if (!spec || !(await prepareWorkRoot())) return disabled();
+    // restricted to the sample's single project; consent stays native. The
+    // sample must be the exact bytes the runner validated (same SHA-256).
+    const bound = await readCodexG3Spec(
+      codexMode.specPath,
+      codexMode.specSha256,
+    );
+    if (!bound || !(await prepareWorkRoot())) return disabled();
     const client = new CodexCatalogClient({
       enabled: true,
       clientVersion,
@@ -264,8 +294,9 @@ async function createCodexCatalog(userData: string): Promise<{
       client,
       adapter: restrictCodexAdapterToProject(
         createCodexSourceAdapter(client),
-        spec.projectPath,
+        bound.spec.projectPath,
       ),
+      construct: { kind: "g3-candidate", specSha256: bound.sha256 },
     };
   }
   if (!realProfileApproved || !(await prepareWorkRoot())) return disabled();
@@ -274,7 +305,11 @@ async function createCodexCatalog(userData: string): Promise<{
     clientVersion,
     workRoot,
   });
-  return { client, adapter: createCodexSourceAdapter(client) };
+  return {
+    client,
+    adapter: createCodexSourceAdapter(client),
+    construct: { kind: "production" },
+  };
 }
 
 async function start(): Promise<void> {
@@ -284,11 +319,15 @@ async function start(): Promise<void> {
   const codex = await createCodexCatalog(userData);
   codexCatalog = codex.client;
   if (shuttingDown) return;
-  if (testMode)
-    console.info(
-      "[workbench] codex catalog",
-      codex.adapter ? codexMode.kind : "off",
-    );
+  if (testUserData !== undefined) {
+    // Main-only, read through the test runner's main evaluation (never IPC):
+    // which construct was actually built and, for G3, the bound sample hash.
+    Object.defineProperty(app, "codexCatalogConstructForTest", {
+      configurable: true,
+      value: Object.freeze({ ...codex.construct }),
+    });
+    console.info("[workbench] codex catalog", codex.construct.kind);
+  }
 
   // Resolve both the trusted IPC origin and resource policy once from
   // the same publication. A later build cannot retarget a live app.

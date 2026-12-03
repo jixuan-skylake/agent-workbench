@@ -1,15 +1,19 @@
 /**
- * P3 main-process Codex wiring helpers: the strict test gate, the private G3
- * sample file, the synthetic fixture, the native consent wording, project
- * restriction, the combined Quit barrier and the "default off" publication.
+ * P3 main-process Codex wiring helpers: the strict test gate, the dedicated
+ * synthetic area, the frozen fake helper and its owned spawn/exit journal,
+ * the native consent wording, project restriction, the combined Quit barrier,
+ * the "default off" publication and the renderer's per-source locate hint.
  *
  * Everything runs against temporary synthetic directories. The synthetic
- * client starts only tests/fixtures/fake-codex-helper.mjs (process.execPath),
- * never the official component, and never reads a real profile.
+ * client runs only the frozen tests/fixtures/fake-codex-catalog-helper.mjs
+ * bytes (process.execPath -e), never the official component, and never reads
+ * a real profile. Exit evidence comes from the parent's own ChildProcess
+ * events recorded in the journal; no process table is scanned.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmod,
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -18,7 +22,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -26,15 +30,19 @@ import type { CodexBoundScope } from "../../src/catalog/catalog.js";
 import { CODEX_COMPONENT } from "../../src/catalog/codex-binary.js";
 import { WorkbenchBridge } from "../../src/main/bridge.js";
 import {
+  CODEX_G3_SHA256_FLAG,
   CODEX_G3_SPEC_FLAG,
   CODEX_SYNTHETIC_FLAG,
+  SYNTHETIC_HELPER_SHA256,
+  TEST_USER_DATA_FLAG,
   closeOwnedCatalogProcesses,
   codexConsentOptions,
-  readCodexG3Spec,
+  loadFrozenSyntheticHelper,
   readSyntheticCodexFixture,
   restrictCodexAdapterToProject,
   selectCodexCatalogMode,
   syntheticCodexClientOptions,
+  verifySyntheticArea,
 } from "../../src/main/codex-catalog-mode.js";
 import { createCodexSourceAdapter } from "../../src/main/catalog-ports.js";
 import { CodexCatalogClient } from "../../src/main/codex-catalog-client.js";
@@ -49,9 +57,13 @@ import {
   emptyObservation,
   reduceObservation,
 } from "../../src/renderer/components/SessionCatalog.js";
+import {
+  readJsonLines,
+  summarizeOwnedChildren,
+} from "../ui/codex-owned-journal.ts";
 
 const helper = fileURLToPath(
-  new URL("../fixtures/fake-codex-helper.mjs", import.meta.url),
+  new URL("../fixtures/fake-codex-catalog-helper.mjs", import.meta.url),
 );
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -69,16 +81,26 @@ function value<T>(result: Result<T>): T {
   return result.value;
 }
 
+async function writePrivate(path: string, data: unknown, mode = 0o600) {
+  await writeFile(path, JSON.stringify(data), { mode });
+  await chmod(path, mode);
+}
+
 describe("selectCodexCatalogMode", () => {
   const userData = "/private/var/aw-test/workbench";
+  const userDataArg = `${TEST_USER_DATA_FLAG}${userData}`;
   const base = {
     isPackaged: false,
     nodeEnv: "test",
     testUserData: userData,
-    argv: [] as string[],
+    argv: [userDataArg] as string[],
   };
-  const fixtureArg = `${CODEX_SYNTHETIC_FLAG}/private/var/aw-test/codex/fixture.json`;
-  const specArg = `${CODEX_G3_SPEC_FLAG}/Users/someone/private/g3.json`;
+  const fixtureArg = `${CODEX_SYNTHETIC_FLAG}/private/var/aw-test/codex-fixture.json`;
+  const sha = "a".repeat(64);
+  const specArgs = [
+    `${CODEX_G3_SPEC_FLAG}/Users/someone/private/g3.json`,
+    `${CODEX_G3_SHA256_FLAG}${sha}`,
+  ];
 
   it("is off without an explicit test flag, even inside the test gate", () => {
     expect(selectCodexCatalogMode(base)).toEqual({ kind: "off" });
@@ -86,163 +108,106 @@ describe("selectCodexCatalogMode", () => {
 
   it("never leaves off for a packaged app, a non-test env or an unsafe userData", () => {
     for (const input of [
-      { ...base, argv: [fixtureArg], isPackaged: true },
-      { ...base, argv: [specArg], isPackaged: true },
-      { ...base, argv: [fixtureArg], nodeEnv: "production" },
-      { ...base, argv: [specArg], nodeEnv: undefined },
+      { ...base, argv: [userDataArg, fixtureArg], isPackaged: true },
+      { ...base, argv: [userDataArg, ...specArgs], isPackaged: true },
+      { ...base, argv: [userDataArg, fixtureArg], nodeEnv: "production" },
+      { ...base, argv: [userDataArg, ...specArgs], nodeEnv: undefined },
       { ...base, argv: [fixtureArg], testUserData: undefined },
-      { ...base, argv: [fixtureArg], testUserData: "relative/workbench" },
-      { ...base, argv: [specArg], testUserData: "" },
+      {
+        ...base,
+        argv: [`${TEST_USER_DATA_FLAG}relative/workbench`, fixtureArg],
+        testUserData: "relative/workbench",
+      },
     ])
       expect(selectCodexCatalogMode(input)).toEqual({ kind: "off" });
   });
 
-  it("rejects ambiguous, repeated, relative or out-of-area flags", () => {
+  it("requires exactly one userData argument naming the same directory", () => {
     for (const argv of [
-      [fixtureArg, specArg],
-      [fixtureArg, fixtureArg],
-      [specArg, specArg],
-      [`${CODEX_SYNTHETIC_FLAG}fixture.json`],
-      [`${CODEX_G3_SPEC_FLAG}g3.json`],
-      [`${CODEX_SYNTHETIC_FLAG}/elsewhere/fixture.json`],
-      [`${CODEX_SYNTHETIC_FLAG}/private/var/aw-test`],
-      [`${CODEX_SYNTHETIC_FLAG}/private/var/aw-test/../x/fixture.json`],
-      [`${CODEX_G3_SPEC_FLAG}/Users/someone/../g3.json`],
+      [fixtureArg],
+      [userDataArg, userDataArg, fixtureArg],
+      [userDataArg, `${TEST_USER_DATA_FLAG}/other/workbench`, fixtureArg],
+      [`${TEST_USER_DATA_FLAG}/other/workbench`, fixtureArg],
     ])
       expect(selectCodexCatalogMode({ ...base, argv })).toEqual({
         kind: "off",
       });
   });
 
+  it("rejects ambiguous, repeated, relative or out-of-area flags", () => {
+    for (const extra of [
+      [fixtureArg, ...specArgs],
+      [fixtureArg, fixtureArg],
+      [...specArgs, specArgs[0]!],
+      [specArgs[0]!],
+      [`${CODEX_G3_SHA256_FLAG}${sha}`],
+      [specArgs[0]!, `${CODEX_G3_SHA256_FLAG}${"A".repeat(64)}`],
+      [specArgs[0]!, `${CODEX_G3_SHA256_FLAG}abc`],
+      [`${CODEX_SYNTHETIC_FLAG}fixture.json`],
+      [`${CODEX_G3_SPEC_FLAG}g3.json`, `${CODEX_G3_SHA256_FLAG}${sha}`],
+      [`${CODEX_SYNTHETIC_FLAG}/elsewhere/codex-fixture.json`],
+      // The fixture must sit directly in the area, not deeper.
+      [`${CODEX_SYNTHETIC_FLAG}/private/var/aw-test/sub/codex-fixture.json`],
+      [`${CODEX_SYNTHETIC_FLAG}/private/var/aw-test`],
+      [`${CODEX_SYNTHETIC_FLAG}/private/var/aw-test/../x/codex-fixture.json`],
+    ])
+      expect(
+        selectCodexCatalogMode({ ...base, argv: [userDataArg, ...extra] }),
+      ).toEqual({ kind: "off" });
+  });
+
   it("selects exactly one gated construct", () => {
-    expect(selectCodexCatalogMode({ ...base, argv: [fixtureArg] })).toEqual({
+    expect(
+      selectCodexCatalogMode({ ...base, argv: [userDataArg, fixtureArg] }),
+    ).toEqual({
       kind: "synthetic",
-      fixturePath: "/private/var/aw-test/codex/fixture.json",
+      fixturePath: "/private/var/aw-test/codex-fixture.json",
       area: "/private/var/aw-test",
+      userData,
     });
-    expect(selectCodexCatalogMode({ ...base, argv: [specArg] })).toEqual({
+    expect(
+      selectCodexCatalogMode({ ...base, argv: [userDataArg, ...specArgs] }),
+    ).toEqual({
       kind: "g3-candidate",
       specPath: "/Users/someone/private/g3.json",
+      specSha256: sha,
     });
-  });
-});
-
-async function writePrivate(path: string, data: unknown, mode = 0o600) {
-  await writeFile(path, JSON.stringify(data), { mode });
-  await chmod(path, mode);
-}
-
-describe("readCodexG3Spec", () => {
-  const sample = {
-    threadId: "019a0000-0000-7000-8000-0000000000c1",
-    updatedAt: "2026-12-03T00:00:00.000Z",
-    archived: "no",
-    kind: "session",
-  };
-
-  async function spec(extra: Record<string, unknown> = {}, mode = 0o600) {
-    const dir = await area();
-    const project = join(dir, "project");
-    await mkdir(project);
-    const file = join(dir, "g3.json");
-    await writePrivate(
-      file,
-      {
-        format: "agent-workbench-codex-g3-sample",
-        version: 1,
-        projectPath: project,
-        samples: [sample],
-        ...extra,
-      },
-      mode,
-    );
-    return { dir, project, file };
-  }
-
-  it("accepts only an owner-only file with the exact sample shape", async () => {
-    const { project, file } = await spec();
-    expect(await readCodexG3Spec(file)).toEqual({
-      projectPath: project,
-      samples: [sample],
-    });
-  });
-
-  it("rejects group/other access, symlinks, oversize and unknown fields", async () => {
-    const loose = await spec({}, 0o644);
-    expect(await readCodexG3Spec(loose.file)).toBeUndefined();
-
-    const linked = await spec();
-    const link = join(linked.dir, "link.json");
-    await symlink(linked.file, link);
-    expect(await readCodexG3Spec(link)).toBeUndefined();
-
-    // A self-declared approval, profile or command is never accepted.
-    for (const extra of [
-      { approved: true },
-      { profile: "/tmp/other" },
-      { binary: "/bin/sh" },
-      { skipSignature: true },
-    ]) {
-      const bad = await spec(extra);
-      expect(await readCodexG3Spec(bad.file)).toBeUndefined();
-    }
-
-    const big = await spec({ padding: "x".repeat(5000) });
-    expect(await readCodexG3Spec(big.file)).toBeUndefined();
-  });
-
-  it("rejects a non-canonical project path and malformed samples", async () => {
-    const { dir, project } = await spec();
-    const alias = join(dir, "alias");
-    await symlink(project, alias);
-    for (const [projectPath, samples] of [
-      [alias, [sample]],
-      [`${project}/`, [sample]],
-      ["relative", [sample]],
-      [project, []],
-      [project, [{ ...sample, threadId: "not-a-uuid" }]],
-      [project, [{ ...sample, archived: "unknown" }]],
-      [project, [{ ...sample, kind: "root" }]],
-      [project, [{ ...sample, updatedAt: "yesterday" }]],
-      [project, [{ ...sample, extra: 1 }]],
-    ] as const) {
-      const file = join(dir, `${randomUUID()}.json`);
-      await writePrivate(file, {
-        format: "agent-workbench-codex-g3-sample",
-        version: 1,
-        projectPath,
-        samples,
-      });
-      expect(await readCodexG3Spec(file)).toBeUndefined();
-    }
   });
 });
 
 /** A synthetic area laid out like the Electron runner prepares it. */
-async function syntheticArea(scenario: Record<string, unknown> = {}) {
+async function syntheticArea(options: Record<string, unknown> = {}) {
   const dir = await area();
+  await chmod(dir, 0o700);
+  const userData = join(dir, "workbench");
   const home = join(dir, "home");
   const codexHome = join(home, ".codex");
   const appRoot = join(dir, "Fake.app");
   const executable = join(appRoot, "Contents", "MacOS", "codex");
-  const helperScript = join(dir, "fake-codex-helper.mjs");
-  const work = join(dir, "workbench", "codex-catalog");
+  const work = join(userData, "codex-catalog");
   const project = join(dir, "project");
+  await mkdir(userData, { mode: 0o700 });
   await mkdir(codexHome, { recursive: true });
   await mkdir(join(appRoot, "Contents", "MacOS"), { recursive: true });
-  await mkdir(work, { recursive: true, mode: 0o700 });
+  await mkdir(work, { mode: 0o700 });
   await mkdir(project);
   await writeFile(executable, "synthetic");
-  await writeFile(helperScript, await readFile(helper));
   await writeFile(join(codexHome, "state_5.sqlite"), "");
   await writeFile(
     join(codexHome, "fake-scenario.json"),
-    JSON.stringify(scenario),
+    JSON.stringify(options),
   );
   const fixtureFile = join(dir, "codex-fixture.json");
-  await writePrivate(fixtureFile, { home, appRoot, executable, helperScript });
+  await writePrivate(fixtureFile, { home, appRoot, executable });
+  const mode = {
+    kind: "synthetic" as const,
+    fixturePath: fixtureFile,
+    area: dir,
+    userData,
+  };
   return {
     dir,
+    userData,
     home,
     codexHome,
     appRoot,
@@ -250,18 +215,63 @@ async function syntheticArea(scenario: Record<string, unknown> = {}) {
     work,
     project,
     fixtureFile,
+    mode,
   };
 }
 
-describe("synthetic fixture", () => {
-  it("accepts only canonical paths inside the private test area", async () => {
+describe("dedicated synthetic area", () => {
+  it("accepts an owner-only canonical area with its own userData", async () => {
     const s = await syntheticArea();
-    const fixture = await readSyntheticCodexFixture({
-      kind: "synthetic",
-      fixturePath: s.fixtureFile,
-      area: s.dir,
-    });
-    expect(fixture).toMatchObject({
+    expect(await verifySyntheticArea(s.mode)).toBe(true);
+  });
+
+  it("refuses shared, linked or loosely permitted areas", async () => {
+    const s = await syntheticArea();
+    await chmod(s.dir, 0o755);
+    expect(await verifySyntheticArea(s.mode)).toBe(false);
+    await chmod(s.dir, 0o700);
+    await chmod(s.userData, 0o755);
+    expect(await verifySyntheticArea(s.mode)).toBe(false);
+    await chmod(s.userData, 0o700);
+
+    const linked = join(await area(), "link-area");
+    await symlink(s.dir, linked);
+    expect(
+      await verifySyntheticArea({
+        ...s.mode,
+        area: linked,
+        userData: join(linked, "workbench"),
+        fixturePath: join(linked, "codex-fixture.json"),
+      }),
+    ).toBe(false);
+    // userData must be a real directory directly inside the area.
+    expect(
+      await verifySyntheticArea({
+        ...s.mode,
+        userData: join(s.dir, "missing"),
+      }),
+    ).toBe(false);
+    expect(
+      await verifySyntheticArea({
+        ...s.mode,
+        area: "/",
+        userData: "/workbench",
+      }),
+    ).toBe(false);
+    expect(
+      await verifySyntheticArea({
+        ...s.mode,
+        area: homedir(),
+        userData: join(homedir(), "workbench"),
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("synthetic fixture", () => {
+  it("accepts only an exact 0600 file with three canonical in-area paths", async () => {
+    const s = await syntheticArea();
+    expect(await readSyntheticCodexFixture(s.mode)).toMatchObject({
       home: s.home,
       appRoot: s.appRoot,
       executable: s.executable,
@@ -271,88 +281,91 @@ describe("synthetic fixture", () => {
     for (const patch of [
       { home: "/" },
       { home: tmpdir() },
+      { home: s.userData },
       { executable: "/bin/sh" },
-      { helperScript: helper },
       { appRoot: CODEX_COMPONENT.appRoot },
-      { extra: "x" },
+      // A script path is never accepted from the fixture any more.
+      { helperScript: join(s.dir, "other.mjs") },
     ]) {
       const bad = join(s.dir, `${randomUUID()}.json`);
       await writePrivate(bad, {
         home: s.home,
         appRoot: s.appRoot,
         executable: s.executable,
-        helperScript: join(s.dir, "fake-codex-helper.mjs"),
         ...patch,
       });
       expect(
-        await readSyntheticCodexFixture({
-          kind: "synthetic",
-          fixturePath: bad,
-          area: s.dir,
-        }),
+        await readSyntheticCodexFixture({ ...s.mode, fixturePath: bad }),
+      ).toBeUndefined();
+    }
+    for (const mode of [0o400, 0o640, 0o644]) {
+      const loose = join(s.dir, `${mode}.json`);
+      await writePrivate(
+        loose,
+        { home: s.home, appRoot: s.appRoot, executable: s.executable },
+        mode,
+      );
+      expect(
+        await readSyntheticCodexFixture({ ...s.mode, fixturePath: loose }),
       ).toBeUndefined();
     }
   });
+});
 
-  it("runs only the owned fake helper and reads synthetic pages end to end", async () => {
-    const s = await syntheticArea({
-      server: {
-        pages: {
-          "active:": {
-            result: {
-              data: [
-                {
-                  id: "019a0000-0000-7000-8000-0000000000a1",
-                  cwd: "PROJECT",
-                  ephemeral: false,
-                  updatedAt: 1_780_000_000,
-                  source: "cli",
-                  forkedFromId: null,
-                  parentThreadId: null,
-                  preview: "SENTINEL-PREVIEW",
-                  name: "SENTINEL-NAME",
-                },
-              ],
-              nextCursor: null,
-            },
-          },
-        },
-      },
-    });
-    // The fake answers rows for this exact cwd only.
-    const scenario = JSON.parse(
-      await readFile(join(s.codexHome, "fake-scenario.json"), "utf8"),
+describe("frozen synthetic helper", () => {
+  it("pins the exact bytes of the P3 fixture", async () => {
+    const bytes = await readFile(helper);
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(
+      SYNTHETIC_HELPER_SHA256,
     );
-    scenario.server.pages["active:"].result.data[0].cwd = s.project;
-    await writeFile(
-      join(s.codexHome, "fake-scenario.json"),
-      JSON.stringify(scenario),
+    expect(await loadFrozenSyntheticHelper(helper)).toBe(
+      bytes.toString("utf8"),
     );
-    const fixture = await readSyntheticCodexFixture({
-      kind: "synthetic",
-      fixturePath: s.fixtureFile,
-      area: s.dir,
-    });
-    expect(fixture).toBeDefined();
-    const options = syntheticCodexClientOptions(fixture!, {
+  });
+
+  it("refuses a changed copy, another script or a link", async () => {
+    const dir = await area();
+    const copy = join(dir, "helper.mjs");
+    await copyFile(helper, copy);
+    expect(await loadFrozenSyntheticHelper(copy)).toBeDefined();
+    await writeFile(copy, `${await readFile(copy, "utf8")}\n// changed`);
+    expect(await loadFrozenSyntheticHelper(copy)).toBeUndefined();
+    const other = join(dir, "other.mjs");
+    await writeFile(other, "process.exit(0)");
+    expect(await loadFrozenSyntheticHelper(other)).toBeUndefined();
+    const link = join(dir, "link.mjs");
+    await symlink(helper, link);
+    expect(await loadFrozenSyntheticHelper(link)).toBeUndefined();
+  });
+});
+
+describe("synthetic client with the owned journal", () => {
+  async function client(options: Record<string, unknown> = {}) {
+    const s = await syntheticArea(options);
+    const fixture = await readSyntheticCodexFixture(s.mode);
+    const helperSource = await loadFrozenSyntheticHelper(helper);
+    expect(fixture && helperSource).toBeTruthy();
+    const journal = join(s.dir, "codex-owned-children.jsonl");
+    const opts = syntheticCodexClientOptions(fixture!, {
       clientVersion: "0.1.0",
       workRoot: s.work,
+      helperSource: helperSource!,
+      journalPath: journal,
     });
-    expect(options.enabled).toBe(true);
-    expect(options.component?.executable).toBe(s.executable);
-    expect(options.component?.version).toBe(CODEX_COMPONENT.version);
-    // The fake launcher refuses any other file, including the official one.
-    expect(() =>
-      options.spawn!(CODEX_COMPONENT.executable, [], { cwd: s.dir, env: {} }),
-    ).toThrow();
-
-    const client = new CodexCatalogClient({
-      ...options,
+    const c = new CodexCatalogClient({
+      ...opts,
       environment: {},
-      timeouts: { page: 3_000, initialize: 3_000, preflight: 3_000 },
+      timeouts: {
+        page: 3_000,
+        initialize: 3_000,
+        preflight: 3_000,
+        eof: 300,
+        term: 300,
+        kill: 1_000,
+      },
     });
-    cleanups.push(async () => void (await client.close()));
-    const adapter = createCodexSourceAdapter(client);
+    cleanups.push(async () => void (await c.close()));
+    const adapter = createCodexSourceAdapter(c);
     const directoryIdentity = {
       selectedPath: s.project,
       canonicalPath: s.project,
@@ -364,10 +377,6 @@ describe("synthetic fixture", () => {
       await adapter.prepareSource(project, new AbortController().signal),
     );
     if (!prepared.available) throw new Error(JSON.stringify(prepared));
-    expect(prepared.codexReader).toEqual({
-      kind: "bundled-cli",
-      version: CODEX_COMPONENT.version,
-    });
     const scope: CodexBoundScope = Object.freeze({
       ...project,
       source: "codex",
@@ -375,6 +384,18 @@ describe("synthetic fixture", () => {
       codexReader: prepared.codexReader!,
       allowedRead: "codex-bundled-helper-indexed-thread-list",
     });
+    return { s, c, adapter, scope, journal, opts };
+  }
+
+  it("refuses to start any file other than the synthetic fixture", async () => {
+    const { opts, s } = await client();
+    expect(() =>
+      opts.spawn!(CODEX_COMPONENT.executable, [], { cwd: s.dir, env: {} }),
+    ).toThrow();
+  });
+
+  it("reads frozen pages and records the parent's real exit events", async () => {
+    const { c, adapter, scope, journal, s } = await client();
     const session = new AbortController();
     const page = value(
       await adapter.listCursorPage(
@@ -385,14 +406,49 @@ describe("synthetic fixture", () => {
       ),
     );
     expect(page.rows).toHaveLength(1);
+    expect(page.nextCursor).toBe("a1");
     expect(JSON.stringify(page)).not.toMatch(/SENTINEL/);
-    session.abort();
-    expect(await client.close()).toEqual({ exitObserved: true });
-    const log = await readFile(join(s.codexHome, "fake-log.jsonl"), "utf8");
-    // The owned fake saw a preflight, a server and a clean EOF.
-    expect(log).toMatch(/"launch":"preflight"/);
-    expect(log).toMatch(/"launch":"server"/);
-    expect(log).toMatch(/"eof":true/);
+    // The server is still alive and idle: spawned, not exited.
+    const during = await readJsonLines(journal);
+    if (during.status !== "ok") throw new Error(during.status);
+    expect(summarizeOwnedChildren(during.entries)).toMatchObject({
+      spawned: 2,
+      exited: 1,
+      unexited: 1,
+    });
+    expect(await c.close()).toEqual({ exitObserved: true });
+    const after = await readJsonLines(journal);
+    if (after.status !== "ok") throw new Error(after.status);
+    expect(summarizeOwnedChildren(after.entries)).toMatchObject({
+      spawned: 2,
+      exited: 2,
+      unexited: 0,
+    });
+    const log = await readJsonLines(join(s.codexHome, "fake-log.jsonl"));
+    if (log.status !== "ok") throw new Error(log.status);
+    expect(log.entries.some((entry) => entry.eof === true)).toBe(true);
+  });
+
+  it("records SIGKILL when the helper ignores EOF and TERM", async () => {
+    const { c, adapter, scope, journal } = await client({
+      onEof: "ignore",
+      onTerm: "ignore",
+    });
+    const session = new AbortController();
+    value(
+      await adapter.listCursorPage(
+        scope,
+        { lane: "active", cursor: null },
+        25,
+        session.signal,
+      ),
+    );
+    expect(await c.close()).toEqual({ exitObserved: true });
+    const after = await readJsonLines(journal);
+    if (after.status !== "ok") throw new Error(after.status);
+    const summary = summarizeOwnedChildren(after.entries);
+    expect(summary).toMatchObject({ exited: 2, unexited: 0 });
+    expect(summary!.signals).toContain("SIGKILL");
   });
 });
 
@@ -654,18 +710,18 @@ describe("bridge default-off publication", () => {
   });
 });
 
-describe("renderer locate", () => {
+describe("renderer locate and hidden-parent hint", () => {
   const state = {
     source: "codex",
     status: "partial",
     reason: "partial-coverage",
     revision: 3,
   } as const;
-  const row = (key: string) => ({
+  const row = (key: string, archived: "yes" | "no" = "no") => ({
     key,
     displayLabel: "019a0000 · 1",
     updatedAt: "2026-12-03T00:00:00.000Z",
-    archived: "no" as const,
+    archived,
     kind: "session" as const,
     relation: "none" as const,
     parentKey: null,
@@ -682,5 +738,50 @@ describe("renderer locate", () => {
     expect(
       reduceObservation(loaded, { type: "locate", key: randomUUID() }),
     ).toBe(loaded);
+  });
+
+  it("binds the hint to this source's observation and its parent key", () => {
+    const parent = randomUUID();
+    const loaded = {
+      ...emptyObservation(state),
+      authorized: true,
+      rows: [row(parent, "yes")],
+    };
+    const hinted = reduceObservation(loaded, {
+      type: "locate-hidden",
+      key: parent,
+    });
+    expect(hinted.hiddenParent).toBe(parent);
+    // Unknown keys do not create a hint.
+    expect(
+      reduceObservation(loaded, { type: "locate-hidden", key: randomUUID() }),
+    ).toBe(loaded);
+    // A successful locate replaces it.
+    expect(
+      reduceObservation(hinted, { type: "locate", key: parent }).hiddenParent,
+    ).toBeNull();
+    // An older or equal notice cannot disturb the current observation.
+    const stale = reduceObservation(hinted, {
+      type: "invalidate",
+      state: { ...state, status: "interrupted", reason: "transport-lost" },
+    });
+    expect(stale.hiddenParent).toBe(parent);
+    // A newer invalidation, a refresh and a revoke clear it with the rows.
+    for (const event of [
+      {
+        type: "invalidate" as const,
+        state: {
+          source: "codex" as const,
+          status: "ungranted" as const,
+          reason: "capture-locked" as const,
+          revision: 4,
+        },
+      },
+      { type: "read-start" as const, mode: "refresh" as const },
+      { type: "revoke-start" as const },
+    ]) {
+      const next = reduceObservation(hinted, event);
+      expect(next.hiddenParent, event.type).toBeNull();
+    }
   });
 });

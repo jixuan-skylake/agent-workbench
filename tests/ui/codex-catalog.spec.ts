@@ -1,62 +1,68 @@
 /**
  * Mac Codex catalog acceptance against the built app's public controls.
  *
- * Default (synthetic G2, author self-check): hidden windows, a private area
- * with its own Electron userData, synthetic home/profile, a copy of the owned
- * fake helper (tests/fixtures/fake-codex-helper.mjs) and frozen five-page
- * data. Three launches, one window at a time:
- *   1. no Codex flag: the production construct shows Codex "disabled";
- *   2. a synthetic flag whose fixture is not owner-only: still disabled;
- *   3. the synthetic construct: consent cancel/allow, five pages over two
- *      lanes, relations and parent locate, filter, refresh, revoke, primary
- *      agent unchanged, reload, and the real Quit barrier with owned exit.
- * Only native dialogs are answered by a main-process stub; main, preload,
- * IPC, renderer and the helper process are real. No official component and
- * no real profile are used.
+ * Default (synthetic G2, author self-check). Hidden windows, one at a time,
+ * all sharing one private test area (owner-only, from mkdtemp) with its own
+ * Electron userData, synthetic home/profile and a 0600 fixture naming only
+ * {home, appRoot, executable}. Main runs the repository's frozen helper
+ * (tests/fixtures/fake-codex-catalog-helper.mjs, pinned by SHA-256) and
+ * journals the parent's own spawn/exit events into the area. Launches:
+ *   1. no Codex flag: production construct, Codex "disabled";
+ *   2. a 0644 fixture, 3. a second userData argument, 4. a 0755 area: all
+ *      stay "disabled" with no journal and no helper log;
+ *   5. the synthetic construct: consent, five pages, relations, locate and
+ *      filter, main full-id checks, refresh, revoke, recipient, reload, and
+ *      the product Quit with an idle owned helper;
+ *   6. the product Quit escalation with a helper ignoring EOF and TERM.
+ * Exit evidence is only (a) the runner's own Electron ChildProcess `exit`
+ * event and (b) main's journal of its own children's real `exit` events.
+ * No process table is scanned. A missing journal or helper log counts as
+ * "nothing started" only where that is expected (ENOENT); anything else is
+ * a failure. The area is removed only after every owned exit was observed.
  *
  * `--real` (G3): prepared for a later reviewed run, never executed by the
- * author. It requires a private owner-only sample file named by
- * WORKBENCH_CODEX_G3_SPEC, a visible window, the user's own directory choice
- * and the user's own answer in the native Codex sheet. It records only a
- * metadata baseline of the default profile before and after, privately, and
- * prints counts and booleans.
+ * author. See runCodexG3 (codex-g3-runner.ts) for the order: the private
+ * sample is validated and bound before any profile metadata, evidence or
+ * launch; the user chooses the directory and answers the native Codex sheet;
+ * identity needs a unique short label plus main's exact full-id match.
  */
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { constants } from "node:fs";
 import {
   chmod,
   copyFile,
   mkdir,
   mkdtemp,
-  open,
-  readFile,
   realpath,
   rm,
-  stat,
   writeFile,
 } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import type { BaseWindow, MessageBoxOptions } from "electron";
 import type { ElectronApplication, Locator, Page } from "playwright";
 import {
-  captureCodexProfileMetadata,
-  compareCodexProfileMetadata,
-} from "./codex-g3-baseline.ts";
+  readCodexG3Spec,
+  type CodexG3Sample,
+} from "../../src/main/codex-g3-sample.ts";
+import { captureCodexProfileMetadata } from "./codex-g3-baseline.ts";
+import { runCodexG3, type G3Observation } from "./codex-g3-runner.ts";
+import {
+  readJsonLines,
+  summarizeOwnedChildren,
+} from "./codex-owned-journal.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const helperSource = join(root, "tests/fixtures/fake-codex-helper.mjs");
+const userDataFlag = "--workbench-test-user-data=";
 const syntheticFlag = "--workbench-test-codex-synthetic=";
 const g3Flag = "--workbench-test-codex-g3-spec=";
+const g3ShaFlag = "--workbench-test-codex-g3-sha256=";
 const projectName = "Codex 目录验收项目";
 const version = "0.171.0-alpha.13";
 const sentinel = "SENTINEL-P3";
 
-/** Frozen synthetic thread ids. P and S share their first 8 hex digits. */
+/** The frozen helper's ids. P and S share their first 8 hex digits. */
 const ids = {
   P: "0193aaaa-0000-7000-8000-000000000001",
   S: "0193aaaa-0000-7000-8000-000000000002",
@@ -67,83 +73,8 @@ const ids = {
   U: "0197bbbb-0000-7000-8000-000000000007",
   missingParent: "0199aaaa-0000-7000-8000-000000000008",
 } as const;
-
-function thread(
-  id: string,
-  cwd: string,
-  updatedAt: number,
-  extra: Record<string, unknown> = {},
-) {
-  return {
-    id,
-    cwd,
-    ephemeral: false,
-    updatedAt,
-    createdAt: updatedAt,
-    source: "cli",
-    forkedFromId: null,
-    parentThreadId: null,
-    sessionId: id,
-    // Extra vendor fields the product must drop without showing them.
-    preview: `${sentinel}-PREVIEW-${id}`,
-    name: `${sentinel}-NAME-${id}`,
-    status: { type: "notLoaded" },
-    turns: [],
-    ...extra,
-  };
-}
-
-/** The five frozen pages (QA plan scenario, simplified to these labels). */
-function scenario(project: string) {
-  const spawn = (parent: string) => ({
-    source: { subAgent: { thread_spawn: { parent_thread_id: parent } } },
-    parentThreadId: parent,
-  });
-  return {
-    server: {
-      secret: `${sentinel}-WARNING`,
-      pages: {
-        "active:": {
-          result: {
-            data: [thread(ids.C, project, 1_780_000_300, spawn(ids.P))],
-            nextCursor: "a1",
-          },
-        },
-        "active:a1": { result: { data: [], nextCursor: "a2" } },
-        "active:a2": {
-          result: {
-            data: [
-              thread(ids.F, project, 1_780_000_400, { forkedFromId: ids.P }),
-              thread(ids.S, project, 1_780_000_200),
-              // Same prefix as the project but another directory: excluded.
-              thread(ids.X, `${project}/sub`, 1_780_000_500),
-            ],
-            nextCursor: null,
-          },
-        },
-        "archived:": {
-          result: {
-            data: [
-              thread(ids.P, project, 1_780_000_100),
-              thread(ids.S, project, 1_780_000_200),
-            ],
-            nextCursor: "z1",
-          },
-        },
-        "archived:z1": {
-          result: {
-            data: [
-              thread(ids.M, project, 1_780_000_600, spawn(ids.missingParent)),
-              // A self fork is contradictory evidence: kind unknown.
-              thread(ids.U, project, 1_780_000_700, { forkedFromId: ids.U }),
-            ],
-            nextCursor: null,
-          },
-        },
-      },
-    },
-  };
-}
+/** Same prefix as P and S, never returned by the helper. */
+const notPublished = "0193aaaa-0000-7000-8000-000000000009";
 
 interface Area {
   dir: string;
@@ -152,66 +83,115 @@ interface Area {
   codexHome: string;
   project: string;
   fixture: string;
+  journal: string;
+  helperLog: string;
 }
 
 async function prepareArea(): Promise<Area> {
   const dir = await realpath(
     await mkdtemp(join(tmpdir(), "workbench-codex-catalog-")),
   );
+  await chmod(dir, 0o700);
   const userData = join(dir, "workbench");
   const home = join(dir, "home");
   const codexHome = join(home, ".codex");
   const project = join(dir, "synthetic-project");
   const appRoot = join(dir, "Fake.app");
   const executable = join(appRoot, "Contents", "MacOS", "codex");
-  const helperScript = join(dir, "fake-codex-helper.mjs");
   await mkdir(userData, { mode: 0o700 });
   await mkdir(codexHome, { recursive: true, mode: 0o700 });
   await mkdir(join(home, ".claude"), { mode: 0o700 });
   await mkdir(project, { mode: 0o700 });
   await mkdir(join(appRoot, "Contents", "MacOS"), { recursive: true });
   await writeFile(executable, "synthetic");
-  await copyFile(helperSource, helperScript);
   await writeFile(join(codexHome, "state_5.sqlite"), "");
-  await writeFile(
-    join(codexHome, "fake-scenario.json"),
-    JSON.stringify(scenario(project)),
-  );
   const fixture = join(dir, "codex-fixture.json");
-  await writeFile(
+  await writeFile(fixture, JSON.stringify({ home, appRoot, executable }), {
+    mode: 0o600,
+  });
+  return {
+    dir,
+    userData,
+    home,
+    codexHome,
+    project,
     fixture,
-    JSON.stringify({ home, appRoot, executable, helperScript }),
-    { mode: 0o600 },
-  );
-  return { dir, userData, home, codexHome, project, fixture };
+    journal: join(dir, "codex-owned-children.jsonl"),
+    helperLog: join(codexHome, "fake-log.jsonl"),
+  };
+}
+
+interface Launched {
+  app: ElectronApplication;
+  page: Page;
+  /** Resolves with the runner's own Electron child's real exit. */
+  exited: Promise<{ code: number | null; signal: string | null }>;
 }
 
 async function launch(
-  area: Area,
+  userData: string,
   extra: string[],
-  options: { hidden: boolean; home?: string } = { hidden: true },
-) {
+  options: { hidden: boolean; home: string },
+): Promise<Launched> {
   const { _electron: electron } = await import("playwright");
   const electronPath: string = createRequire(import.meta.url)("electron");
   const app = await electron.launch({
     executablePath: electronPath,
     args: [
       root,
-      `--workbench-test-user-data=${area.userData}`,
+      `${userDataFlag}${userData}`,
       ...(options.hidden ? ["--workbench-test-hidden"] : []),
       ...extra,
     ],
     cwd: root,
-    env: { HOME: options.home ?? area.home, NODE_ENV: "test" },
+    env: { HOME: options.home, NODE_ENV: "test" },
     chromiumSandbox: true,
     timeout: 20_000,
   });
+  const child = app.process();
+  const exited = new Promise<{ code: number | null; signal: string | null }>(
+    (resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null)
+        resolve({ code: child.exitCode, signal: child.signalCode });
+      else child.once("exit", (code, signal) => resolve({ code, signal }));
+    },
+  );
   const page = await app.firstWindow({ timeout: 10_000 });
   page.setDefaultTimeout(options.hidden ? 8_000 : 300_000);
   await page.waitForFunction(
     () => document.getElementById("startup-status")?.textContent === "",
   );
-  return { app, page };
+  return { app, page, exited };
+}
+
+/**
+ * The product Quit entry (app.quit, as ⌘Q does). exitObserved only when the
+ * runner's own Electron child really exited within the limit. Playwright's
+ * close() is never used for this: it is test cleanup, not the product path.
+ */
+async function productQuit(launched: Launched, ms = 30_000) {
+  try {
+    await launched.app.evaluate(({ app }) => {
+      setImmediate(() => app.quit());
+    });
+  } catch {
+    // The process may already be leaving; the exit event decides.
+  }
+  const timeout = new Promise<null>((resolve) =>
+    setTimeout(() => resolve(null), ms).unref(),
+  );
+  const result = await Promise.race([launched.exited, timeout]);
+  return { exitObserved: result !== null, result };
+}
+
+/** Test cleanup only (never reported as a product Quit). */
+async function cleanupApp(launched: Launched) {
+  try {
+    launched.app.process().kill("SIGKILL");
+  } catch {
+    // Already gone.
+  }
+  await launched.app.close().catch(() => {});
 }
 
 /** Answer only native dialogs, inside main; record Codex sheet options. */
@@ -266,6 +246,37 @@ function codexSheets(app: ElectronApplication) {
   );
 }
 
+/** What main actually built (main-only marker, read via main evaluation). */
+function construct(app: ElectronApplication) {
+  return app.evaluate(
+    ({ app }) =>
+      (
+        app as unknown as {
+          codexCatalogConstructForTest?: { kind: string; specSha256?: string };
+        }
+      ).codexCatalogConstructForTest ?? { kind: "absent" },
+  );
+}
+
+/** Main's exact full-id answer; full ids never enter a Page call. */
+function mainMatch(app: ElectronApplication, viewId: string, uuid: string) {
+  return app.evaluate(
+    ({ app }, input) => {
+      const host = app as unknown as {
+        matchCatalogRoot?: (
+          viewId: string,
+          source: string,
+          uuid: string,
+        ) => { matched: boolean; count: number };
+      };
+      if (typeof host.matchCatalogRoot !== "function")
+        throw new Error("The isolated main comparison is unavailable.");
+      return host.matchCatalogRoot(input.viewId, "codex", input.uuid);
+    },
+    { viewId, uuid },
+  );
+}
+
 async function createProject(page: Page, projectPath: string) {
   const button = (name: string) =>
     page.getByRole("button", { name, exact: true });
@@ -290,6 +301,22 @@ async function createProject(page: Page, projectPath: string) {
   await page.getByRole("heading", { name: projectName, exact: true }).waitFor();
 }
 
+async function openExistingProject(page: Page) {
+  await page
+    .getByRole("navigation", { name: "项目" })
+    .getByRole("button", { name: projectName })
+    .click();
+  await page.getByRole("heading", { name: projectName, exact: true }).waitFor();
+}
+
+let projectCreated = false;
+/** The project persists in the shared userData across the launches. */
+async function enterProject(page: Page, projectPath: string) {
+  if (projectCreated) return openExistingProject(page);
+  await createProject(page, projectPath);
+  projectCreated = true;
+}
+
 function catalog(page: Page) {
   const views = page.getByRole("navigation", { name: "项目视图" });
   const region = page.getByRole("region", { name: "会话目录", exact: true });
@@ -308,6 +335,11 @@ function catalog(page: Page) {
       views.getByRole("button", { name: "会话", exact: true }).click(),
     leave: () =>
       views.getByRole("button", { name: "主会话", exact: true }).click(),
+    viewId: async () => {
+      const value = await region.getAttribute("data-catalog-view-id");
+      assert.ok(value, "The open catalog has a view id.");
+      return value;
+    },
     region,
     codex,
     claude,
@@ -315,6 +347,11 @@ function catalog(page: Page) {
       locator.getByRole("status").first().innerText(),
     button: (name: string) => codex.getByRole("button", { name, exact: true }),
     list,
+    /** All loaded rows (unfiltered by attributes) with this label prefix. */
+    prefixRows: (prefix: string) =>
+      list
+        .getByRole("listitem")
+        .filter({ has: page.getByText(new RegExp(`^${prefix} · [0-9]+$`)) }),
     row: (prefix: string, archived?: "已归档" | "未归档") => {
       let rows = list
         .getByRole("listitem")
@@ -329,29 +366,23 @@ function catalog(page: Page) {
 
 type Catalog = ReturnType<typeof catalog>;
 
-async function fakeLog(area: Area) {
-  try {
-    return (await readFile(join(area.codexHome, "fake-log.jsonl"), "utf8"))
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
-  } catch {
-    return [];
-  }
+/** Strict reads of the owned evidence; "invalid" always fails. */
+async function journalSummary(area: Area) {
+  const read = await readJsonLines(area.journal);
+  if (read.status === "missing") return "missing" as const;
+  assert.equal(read.status, "ok", "the owned journal must be readable");
+  if (read.status !== "ok") throw new Error("unreachable");
+  const summary = summarizeOwnedChildren(read.entries);
+  assert.ok(summary, "the owned journal must be well ordered");
+  return summary;
 }
 
-const pgrep = promisify(execFile);
-/** Owned fake helpers still alive, identified by this area's script path. */
-async function ownedHelpers(area: Area): Promise<number> {
-  try {
-    const { stdout } = await pgrep("/usr/bin/pgrep", [
-      "-f",
-      join(area.dir, "fake-codex-helper.mjs"),
-    ]);
-    return stdout.trim().split("\n").filter(Boolean).length;
-  } catch {
-    return 0; // pgrep exits 1 when nothing matches.
-  }
+async function helperLog(area: Area) {
+  const read = await readJsonLines(area.helperLog);
+  if (read.status === "missing") return "missing" as const;
+  assert.equal(read.status, "ok", "the helper log must be readable");
+  if (read.status !== "ok") throw new Error("unreachable");
+  return read.entries;
 }
 
 async function until(check: () => Promise<boolean>, ms = 8_000) {
@@ -363,7 +394,19 @@ async function until(check: () => Promise<boolean>, ms = 8_000) {
   return check();
 }
 
-const results: Array<[string, "PASS" | "FAIL" | "NOT RUN", string?]> = [];
+/** Children spawned so far; the journal must exist in the synthetic run. */
+async function spawnedCount(area: Area) {
+  const summary = await journalSummary(area);
+  assert.notEqual(summary, "missing", "the synthetic construct journals");
+  return summary === "missing" ? -1 : summary.spawned;
+}
+
+const allExited = async (area: Area) => {
+  const summary = await journalSummary(area);
+  return summary !== "missing" && summary.unexited === 0;
+};
+
+const results: Array<[string, "PASS" | "FAIL", string?]> = [];
 async function step(name: string, body: () => Promise<void>) {
   try {
     await body();
@@ -374,14 +417,23 @@ async function step(name: string, body: () => Promise<void>) {
   }
 }
 
-/** Launch 1 and 2: the production construct and a rejected fixture. */
-async function disabledConstruct(area: Area, extra: string[], name: string) {
-  const { app, page } = await launch(area, extra);
+/** Launches 1–4: every one must stay disabled and start nothing. */
+async function disabledConstruct(
+  area: Area,
+  extra: string[],
+  name: string,
+): Promise<boolean> {
+  const launched = await launch(area.userData, extra, {
+    hidden: true,
+    home: area.home,
+  });
+  let exitObserved = false;
   try {
-    await stubDialogs(app, area.project);
+    await stubDialogs(launched.app, area.project);
     await step(name, async () => {
-      await createProjectOnce(page, area.project);
-      const view = catalog(page);
+      assert.deepEqual(await construct(launched.app), { kind: "off" });
+      await enterProject(launched.page, area.project);
+      const view = catalog(launched.page);
       await view.enter();
       await view.codex.getByRole("status").first().waitFor();
       assert.equal(await view.status(view.codex), "此版本默认关闭 Codex 读取");
@@ -392,31 +444,18 @@ async function disabledConstruct(area: Area, extra: string[], name: string) {
         0,
       );
       assert.equal(await view.status(view.claude), "尚未允许读取");
-      assert.equal((await fakeLog(area)).length, 0, "no Codex launch");
+      // Strict: never created (ENOENT), not unreadable.
+      assert.equal(await journalSummary(area), "missing");
+      assert.equal(await helperLog(area), "missing");
       await view.leave();
+      const quit = await productQuit(launched);
+      exitObserved = quit.exitObserved;
+      assert.equal(quit.exitObserved, true, "product Quit exited");
     });
   } finally {
-    await app.close();
+    if (!exitObserved) await cleanupApp(launched);
   }
-}
-
-let projectCreated = false;
-/** The project persists in the shared userData across the launches. */
-async function createProjectOnce(page: Page, projectPath: string) {
-  if (!projectCreated) {
-    await createProject(page, projectPath);
-    projectCreated = true;
-    return;
-  }
-  await openExistingProject(page);
-}
-
-async function openExistingProject(page: Page) {
-  await page
-    .getByRole("navigation", { name: "项目" })
-    .getByRole("button", { name: projectName })
-    .click();
-  await page.getByRole("heading", { name: projectName, exact: true }).waitFor();
+  return exitObserved;
 }
 
 async function walkFivePages(
@@ -429,7 +468,7 @@ async function walkFivePages(
     assert.equal(await view.status(view.codex), "尚未允许读取");
     await answerCodex(app, 0);
     await view.button("允许读取 Codex 会话").click();
-    await until(async () => (await codexSheets(app)).length === 1);
+    assert.ok(await until(async () => (await codexSheets(app)).length === 1));
     await view.button("允许读取 Codex 会话").waitFor();
     assert.equal(await view.button("刷新").count(), 0);
     const [sheet] = await codexSheets(app);
@@ -442,12 +481,13 @@ async function walkFivePages(
     );
     assert.ok(sheet!.detail!.includes(version));
     assert.ok(!sheet!.detail!.includes("Claude"));
-    assert.equal((await fakeLog(area)).length, 0, "cancel starts nothing");
+    // The construct line exists; nothing may have been spawned.
+    assert.equal(await spawnedCount(area), 0, "cancel starts nothing");
     await answerCodex(app, 1);
     await view.button("允许读取 Codex 会话").click();
     await view.button("刷新").waitFor();
     assert.equal(await view.status(view.codex), "已允许，尚未读取");
-    assert.equal((await fakeLog(area)).length, 0, "a grant starts nothing");
+    assert.equal(await spawnedCount(area), 0, "a grant starts nothing");
   });
 
   await step(
@@ -465,7 +505,6 @@ async function walkFivePages(
         await c.getByText("父会话未加载", { exact: true }).count(),
         1,
       );
-
       await view.button("加载更多").click();
       await view.observed(2);
       await view.button("加载更多").click();
@@ -478,15 +517,10 @@ async function walkFivePages(
         1,
       );
       assert.equal(await view.row("0198eeee").count(), 0, "other cwd excluded");
-
       await view.button("加载更多").click();
       await view.observed(4);
       await view.codex.getByText("本页排除 0 项，去重 1 项。").waitFor();
-      assert.equal(
-        await view.row("0193aaaa").count(),
-        2,
-        "P and S only once each",
-      );
+      assert.equal(await view.prefixRows("0193aaaa").count(), 2);
       const p = view.row("0193aaaa", "已归档");
       const s = view.row("0193aaaa", "未归档");
       assert.equal(await p.count(), 1);
@@ -503,7 +537,6 @@ async function walkFivePages(
       await f
         .getByRole("button", { name: `定位来源会话 ${pLabel}`, exact: true })
         .waitFor();
-
       await view.button("加载更多").click();
       await view.observed(5);
       assert.equal(
@@ -523,7 +556,6 @@ async function walkFivePages(
       assert.equal(await u.getByText("类型未知", { exact: true }).count(), 1);
       assert.equal(await u.getByText("关系未知", { exact: true }).count(), 1);
 
-      // Locate by keyboard: the same-prefix session S must not be chosen.
       await locateParent.focus();
       await locateParent.press("Enter");
       const pButton = p.getByRole("button").first();
@@ -535,17 +567,21 @@ async function walkFivePages(
         true,
       );
 
-      // A parent hidden by the filter is reported, not silently selected.
+      // A parent hidden by the filter is reported, not silently selected; the
+      // hint disappears when the filter shows it again.
       const filter = view.codex.getByLabel("筛选已加载记录");
       await filter.selectOption("no");
       assert.equal(await view.row("0193aaaa", "已归档").count(), 0);
       await c.getByRole("button", { name: `定位父会话 ${pLabel}` }).click();
-      await view.codex.getByText("父会话已加载，但被当前筛选隐藏").waitFor();
-      await filter.selectOption("yes");
-      assert.equal(await view.row("0194cccc").count(), 0);
+      const hint = view.codex.getByText("父会话已加载，但被当前筛选隐藏");
+      await hint.waitFor();
       await filter.selectOption("all");
+      await hint.waitFor({ state: "hidden" });
+      const log = await helperLog(area);
+      assert.notEqual(log, "missing");
       assert.equal(
-        (await fakeLog(area)).filter((entry) => entry.frame).length,
+        (log as Record<string, unknown>[]).filter((entry) => entry.frame)
+          .length,
         7,
         "filtering issued no request",
       );
@@ -555,17 +591,31 @@ async function walkFivePages(
   await step("P3-13 projection hides vendor text and full ids", async () => {
     const html = await view.region.evaluate((node) => node.outerHTML);
     assert.equal(html.includes(sentinel), false);
-    for (const id of Object.values(ids))
+    for (const id of [...Object.values(ids), notPublished])
       assert.equal(html.toLowerCase().includes(id), false);
   });
 
   await step(
+    "G3 identity helper: main confirms exact published ids only",
+    async () => {
+      const viewId = await view.viewId();
+      const hit = { matched: true, count: 1 };
+      const miss = { matched: false, count: 0 };
+      for (const id of [ids.P, ids.S, ids.C, ids.F, ids.M, ids.U])
+        assert.deepEqual(await mainMatch(app, viewId, id), hit, id);
+      // Excluded row, merely reserved parent, and a same-prefix id never
+      // returned: all misses, although "0193aaaa" is visible twice.
+      for (const id of [ids.X, ids.missingParent, notPublished])
+        assert.deepEqual(await mainMatch(app, viewId, id), miss, id);
+    },
+  );
+
+  await step(
     "P3-04 frames, lanes and cursors seen by the owned helper",
     async () => {
-      const log = await fakeLog(area);
-      const launches = log.filter((entry) => entry.launch);
+      const log = (await helperLog(area)) as Record<string, unknown>[];
       assert.deepEqual(
-        launches.map((entry) => entry.launch),
+        log.filter((entry) => entry.launch).map((entry) => entry.launch),
         ["preflight", "server"],
       );
       const frames = log
@@ -598,32 +648,45 @@ async function walkFivePages(
         ],
       );
       for (const frame of lists) assert.equal(frame.params!.cwd, area.project);
-      // The walk ended, so the helper received EOF and actually exited.
+      // The walk ended: the helper got EOF and the parent saw its real exit.
       assert.ok(
-        await until(async () =>
-          (await fakeLog(area)).some((entry) => entry.eof === true),
-        ),
+        await until(async () => {
+          const entries = await helperLog(area);
+          return (
+            entries !== "missing" && entries.some((entry) => entry.eof === true)
+          );
+        }),
       );
-      assert.ok(await until(async () => (await ownedHelpers(area)) === 0));
+      assert.ok(await until(() => allExited(area)), "owned helper exited");
+      const summary = await journalSummary(area);
+      assert.notEqual(summary, "missing");
+      if (summary !== "missing")
+        assert.deepEqual(summary.launches, ["preflight", "server"]);
     },
   );
 }
 
-async function syntheticConstruct(area: Area) {
-  const { app, page } = await launch(area, [`${syntheticFlag}${area.fixture}`]);
-  let quitChecked = false;
+/** Launch 5: the synthetic construct end to end. */
+async function syntheticConstruct(area: Area): Promise<boolean> {
+  const launched = await launch(
+    area.userData,
+    [`${syntheticFlag}${area.fixture}`],
+    { hidden: true, home: area.home },
+  );
+  const { app, page } = launched;
+  let exitObserved = false;
   try {
     await stubDialogs(app, area.project);
-    await createProjectOnce(page, area.project);
+    assert.deepEqual(await construct(app), { kind: "synthetic" });
+    await enterProject(page, area.project);
     const view = catalog(page);
     await view.enter();
     await walkFivePages(app, area, view);
     const evidence = process.env.WORKBENCH_CODEX_UI_EVIDENCE;
-    if (evidence && isAbsolute(evidence)) {
+    if (evidence && isAbsolute(evidence))
       await view.codex.screenshot({
         path: join(evidence, "codex-card-synthetic.png"),
       });
-    }
 
     await step(
       "P3-07 refresh clears and restarts from active/null",
@@ -631,19 +694,43 @@ async function syntheticConstruct(area: Area) {
         await view.button("刷新").click();
         await view.observed(1);
         assert.equal(await view.list.getByRole("listitem").count(), 1);
-        const servers = (await fakeLog(area)).filter(
-          (entry) => entry.launch === "server",
-        );
-        assert.equal(servers.length, 2, "a new session uses a new helper");
+        const viewId = await view.viewId();
+        assert.deepEqual(await mainMatch(app, viewId, ids.C), {
+          matched: true,
+          count: 1,
+        });
+        // The previous snapshot's ids are gone with it.
+        assert.deepEqual(await mainMatch(app, viewId, ids.P), {
+          matched: false,
+          count: 0,
+        });
+        const summary = await journalSummary(area);
+        assert.notEqual(summary, "missing");
+        if (summary !== "missing")
+          assert.deepEqual(summary.launches, [
+            "preflight",
+            "server",
+            "preflight",
+            "server",
+          ]);
       },
     );
 
-    await step("P3-08 revoke clears rows and needs a new grant", async () => {
-      await view.button("撤回读取权限").click();
-      await view.button("允许读取 Codex 会话").waitFor();
-      assert.equal(await view.list.count(), 0);
-      assert.ok(await until(async () => (await ownedHelpers(area)) === 0));
-    });
+    await step(
+      "P3-08 revoke clears rows, main matches and the helper",
+      async () => {
+        const viewId = await view.viewId();
+        await view.button("撤回读取权限").click();
+        await view.button("允许读取 Codex 会话").waitFor();
+        assert.equal(await view.list.count(), 0);
+        assert.equal(await view.codex.getByRole("listitem").count(), 0);
+        assert.deepEqual(await mainMatch(app, viewId, ids.C), {
+          matched: false,
+          count: 0,
+        });
+        assert.ok(await until(() => allExited(area)), "owned helper exited");
+      },
+    );
 
     await step("P3-12 primary agent and recipient unchanged", async () => {
       assert.equal(await view.status(view.claude), "尚未允许读取");
@@ -668,194 +755,252 @@ async function syntheticConstruct(area: Area) {
       await reopened.enter();
       await reopened.button("允许读取 Codex 会话").waitFor();
       assert.equal(await reopened.list.count(), 0);
-      assert.ok(await until(async () => (await ownedHelpers(area)) === 0));
+      assert.ok(await until(() => allExited(area)), "owned helper exited");
     });
 
-    await step("P3-11 Quit waits for the idle owned helper", async () => {
-      const reopened = catalog(page);
-      await answerCodex(app, 1);
-      await reopened.button("允许读取 Codex 会话").click();
-      await reopened.button("刷新").click();
-      await reopened.observed(1);
-      // Page 1 has a cursor: the helper stays alive and idle.
-      assert.equal(await ownedHelpers(area), 1);
-      const eofBefore = (await fakeLog(area)).filter(
-        (entry) => entry.eof,
-      ).length;
-      await app.close();
-      quitChecked = true;
-      assert.equal(await ownedHelpers(area), 0);
-      const eofAfter = (await fakeLog(area)).filter(
-        (entry) => entry.eof,
-      ).length;
-      assert.equal(eofAfter, eofBefore + 1, "Quit ended stdin before exit");
+    await step(
+      "P3-11 product Quit waits for the idle owned helper",
+      async () => {
+        const reopened = catalog(page);
+        await answerCodex(app, 1);
+        await reopened.button("允许读取 Codex 会话").click();
+        await reopened.button("刷新").click();
+        await reopened.observed(1);
+        const before = await journalSummary(area);
+        assert.ok(before !== "missing" && before.unexited === 1, "idle helper");
+        const eofBefore = (
+          (await helperLog(area)) as Record<string, unknown>[]
+        ).filter((entry) => entry.eof).length;
+        const quit = await productQuit(launched);
+        exitObserved = quit.exitObserved;
+        assert.equal(quit.exitObserved, true, "the app process exited");
+        const after = await journalSummary(area);
+        assert.ok(after !== "missing" && after.unexited === 0, "helper exited");
+        const eofAfter = (
+          (await helperLog(area)) as Record<string, unknown>[]
+        ).filter((entry) => entry.eof).length;
+        assert.equal(eofAfter, eofBefore + 1, "Quit ended stdin before exit");
+      },
+    );
+  } finally {
+    if (!exitObserved) await cleanupApp(launched);
+  }
+  return exitObserved;
+}
+
+/** Launch 6: helper ignores EOF and TERM; the product Quit must escalate. */
+async function quitEscalation(area: Area): Promise<boolean> {
+  await writeFile(
+    join(area.codexHome, "fake-scenario.json"),
+    JSON.stringify({ onEof: "ignore", onTerm: "ignore" }),
+  );
+  const launched = await launch(
+    area.userData,
+    [`${syntheticFlag}${area.fixture}`],
+    { hidden: true, home: area.home },
+  );
+  let exitObserved = false;
+  try {
+    await stubDialogs(launched.app, area.project);
+    await step("P3-11 product Quit escalates EOF → TERM → KILL", async () => {
+      await openExistingProject(launched.page);
+      const view = catalog(launched.page);
+      await view.enter();
+      await answerCodex(launched.app, 1);
+      await view.button("允许读取 Codex 会话").click();
+      await view.button("刷新").click();
+      await view.observed(1);
+      const before = await journalSummary(area);
+      assert.ok(before !== "missing" && before.unexited === 1, "idle helper");
+      const quit = await productQuit(launched, 40_000);
+      exitObserved = quit.exitObserved;
+      assert.equal(quit.exitObserved, true, "the app process exited");
+      const after = await journalSummary(area);
+      assert.ok(after !== "missing" && after.unexited === 0, "helper exited");
+      assert.equal(after.signals.at(-1), "SIGKILL", "escalated to KILL");
     });
   } finally {
-    if (!quitChecked) await app.close();
+    if (!exitObserved) await cleanupApp(launched);
   }
+  return exitObserved;
 }
 
 async function verifySynthetic() {
   const area = await prepareArea();
+  let clean = true;
   try {
-    await disabledConstruct(area, [], "P3-01 production construct is disabled");
-    // A fixture readable by group/other never selects the synthetic construct.
+    clean &&= await disabledConstruct(
+      area,
+      [],
+      "P3-01 production construct is disabled",
+    );
     const loose = join(area.dir, "loose-fixture.json");
     await copyFile(area.fixture, loose);
     await chmod(loose, 0o644);
-    await disabledConstruct(
+    clean &&= await disabledConstruct(
       area,
       [`${syntheticFlag}${loose}`],
-      "P3-01 loose fixture stays disabled",
+      "P3-01/I4 0644 fixture stays disabled",
     );
-    await syntheticConstruct(area);
+    clean &&= await disabledConstruct(
+      area,
+      [`${userDataFlag}${area.userData}`, `${syntheticFlag}${area.fixture}`],
+      "I4 a second userData argument stays disabled",
+    );
+    await chmod(area.dir, 0o755);
+    try {
+      clean &&= await disabledConstruct(
+        area,
+        [`${syntheticFlag}${area.fixture}`],
+        "I4 a non-private area stays disabled",
+      );
+    } finally {
+      await chmod(area.dir, 0o700);
+    }
+    clean &&= await syntheticConstruct(area);
+    clean &&= await quitEscalation(area);
+  } catch (error) {
+    clean = false;
+    throw error;
   } finally {
     for (const [name, outcome, note] of results)
       console.log(`${outcome} ${name}${note ? ` — ${note}` : ""}`);
-    assert.equal(await ownedHelpers(area), 0, "no owned helper left");
-    await rm(area.dir, { recursive: true, force: true });
-  }
-}
-
-/** Strict reader of the private G3 sample (mirrors main's own check). */
-async function g3Samples(path: string) {
-  try {
-    const file = await open(
-      path,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-    try {
-      const metadata = await file.stat();
-      if (
-        !metadata.isFile() ||
-        metadata.uid !== process.getuid?.() ||
-        (metadata.mode & 0o077) !== 0 ||
-        metadata.size > 4096
-      )
-        return;
-      const bytes = Buffer.alloc(4097);
-      const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-      if (bytesRead > 4096) return;
-      const spec = JSON.parse(bytes.subarray(0, bytesRead).toString("utf8"));
-      if (
-        spec?.format !== "agent-workbench-codex-g3-sample" ||
-        spec.version !== 1 ||
-        Object.keys(spec).length !== 4 ||
-        typeof spec.projectPath !== "string" ||
-        (await realpath(spec.projectPath)) !== spec.projectPath ||
-        !Array.isArray(spec.samples)
-      )
-        return;
-      return spec as {
-        projectPath: string;
-        samples: Array<{
-          threadId: string;
-          updatedAt: string;
-          archived: "yes" | "no";
-          kind: "session" | "fork" | "child" | "unknown";
-        }>;
-      };
-    } finally {
-      await file.close();
+    // Remove the area only when every owned exit was observed.
+    const summary = await journalSummary(area).catch(() => undefined);
+    const childrenGone =
+      summary === "missing" ||
+      (summary !== undefined && summary.unexited === 0);
+    if (clean && childrenGone)
+      await rm(area.dir, { recursive: true, force: true });
+    else {
+      console.log(`保留合成测试区以便核查：${area.dir}`);
+      process.exitCode = 1;
     }
-  } catch {
-    return undefined;
   }
 }
 
-/**
- * G3 entry (prepared only). Main independently re-validates the same file
- * and refuses every other project; consent and directory choice are the
- * user's own native actions. Only counts and booleans are printed.
- */
+/** G3 steps (prepared only; the author never runs this path). */
 async function verifyG3(specPath: string) {
-  const spec = await g3Samples(specPath);
-  if (!spec) {
-    console.log("G3 未执行。私有样本无效或权限不是仅本人可读。");
-    return;
-  }
-  const codexHome = join(homedir(), ".codex");
-  const evidence = join(dirname(specPath), `codex-g3-${Date.now()}`);
-  await mkdir(evidence, { mode: 0o700 });
-  const before = await captureCodexProfileMetadata(codexHome);
-  await writeFile(join(evidence, "before.json"), JSON.stringify(before), {
-    mode: 0o600,
+  const codexHome = join(await realpath(homedir()), ".codex");
+  const report = await runCodexG3(specPath, {
+    readSpec: (path) => readCodexG3Spec(path),
+    capture: () => captureCodexProfileMetadata(codexHome),
+    createEvidence: async () => {
+      const dir = join(dirname(specPath), `codex-g3-${Date.now()}`);
+      await mkdir(dir, { mode: 0o700 });
+      return {
+        write: (name, data) =>
+          writeFile(join(dir, `${name}.json`), JSON.stringify(data), {
+            mode: 0o600,
+            flag: "wx",
+          }),
+      };
+    },
+    launch: async (bound) => {
+      const area = await realpath(
+        await mkdtemp(join(tmpdir(), "workbench-g3-")),
+      );
+      const userData = join(area, "workbench");
+      await mkdir(userData, { mode: 0o700 });
+      const launched = await launch(
+        userData,
+        [`${g3Flag}${specPath}`, `${g3ShaFlag}${bound.sha256}`],
+        { hidden: false, home: homedir() },
+      );
+      const view = catalog(launched.page);
+      const kinds: Record<string, string> = {
+        会话: "session",
+        分叉: "fork",
+        "子 Agent": "child",
+        类型未知: "unknown",
+      };
+      return {
+        construct: () => construct(launched.app),
+        observe: async (samples: readonly CodexG3Sample[]) => {
+          console.log("请在原生选择框中亲自选择本次获准的项目目录。");
+          await createProject(launched.page, bound.spec.projectPath);
+          await view.enter();
+          await view.button("允许读取 Codex 会话").waitFor();
+          console.log(
+            "请核对 Codex 原生授权框的目录、默认资料目录和组件版本，再亲自决定是否允许。",
+          );
+          await view.button("允许读取 Codex 会话").click();
+          await view.button("刷新").click();
+          let pages = 1;
+          await view.observed(pages);
+          while (await view.button("加载更多").isVisible()) {
+            await view.button("加载更多").click();
+            await view.observed(++pages);
+          }
+          const filter = view.codex.getByLabel("筛选已加载记录");
+          if (await filter.count()) await filter.selectOption("all");
+          const viewId = await view.viewId();
+          const observations: G3Observation[] = [];
+          for (const sample of samples) {
+            const rows = view.prefixRows(sample.threadId.slice(0, 8));
+            const prefixRows = await rows.count();
+            const { matched } = await mainMatch(
+              launched.app,
+              viewId,
+              sample.threadId,
+            );
+            let row: G3Observation["row"];
+            if (prefixRows === 1) {
+              const single = rows.first();
+              const text = await single.getByRole("button").first().innerText();
+              row = {
+                updatedAt: await single
+                  .locator("time")
+                  .first()
+                  .getAttribute("datetime"),
+                archived: text.includes("已归档")
+                  ? "yes"
+                  : text.includes("未归档")
+                    ? "no"
+                    : "unknown",
+                kind:
+                  Object.entries(kinds).find(([label]) =>
+                    text.includes(label),
+                  )?.[1] ?? "unknown",
+              };
+            }
+            observations.push({ prefixRows, mainMatched: matched, row });
+          }
+          return observations;
+        },
+        revoke: async (samples: readonly CodexG3Sample[]) => {
+          const viewId = await view.viewId();
+          await view.button("撤回读取权限").click();
+          await view.button("允许读取 Codex 会话").waitFor();
+          let mainMisses = 0;
+          for (const sample of samples)
+            if (
+              !(await mainMatch(launched.app, viewId, sample.threadId)).matched
+            )
+              mainMisses++;
+          return {
+            rows: await view.codex.getByRole("listitem").count(),
+            mainMisses,
+          };
+        },
+        quit: async () => {
+          const quit = await productQuit(launched, 60_000);
+          if (quit.exitObserved)
+            await rm(area, { recursive: true, force: true });
+          return { exitObserved: quit.exitObserved };
+        },
+        cleanup: () => cleanupApp(launched),
+      };
+    },
   });
-  const area = await realpath(await mkdtemp(join(tmpdir(), "workbench-g3-")));
-  const userData = join(area, "workbench");
-  await mkdir(userData, { mode: 0o700 });
-  const fakeArea = {
-    dir: area,
-    userData,
-    home: homedir(),
-    codexHome,
-    project: spec.projectPath,
-    fixture: "",
-  };
-  const { app, page } = await launch(fakeArea, [`${g3Flag}${specPath}`], {
-    hidden: false,
-    home: homedir(),
-  });
-  let found = 0;
-  let ambiguous = 0;
-  try {
-    console.log("请在原生选择框中亲自选择本次获准的项目目录。");
-    await createProject(page, spec.projectPath);
-    const view = catalog(page);
-    await view.enter();
-    await view.button("允许读取 Codex 会话").waitFor();
-    console.log(
-      "请核对 Codex 原生授权框的目录、默认资料目录和组件版本，再亲自决定是否允许。",
-    );
-    await view.button("允许读取 Codex 会话").click();
-    await view.button("刷新").waitFor();
-    await view.button("刷新").click();
-    let pages = 1;
-    await view.observed(pages);
-    while (await view.button("加载更多").isVisible()) {
-      await view.button("加载更多").click();
-      await view.observed(++pages);
-    }
-    const kinds = {
-      session: "会话",
-      fork: "分叉",
-      child: "子 Agent",
-      unknown: "类型未知",
-    };
-    for (const sample of spec.samples) {
-      const rows = view
-        .row(
-          sample.threadId.slice(0, 8).toLowerCase(),
-          sample.archived === "yes" ? "已归档" : "未归档",
-        )
-        .filter({ has: page.locator(`time[datetime="${sample.updatedAt}"]`) })
-        .filter({ has: page.getByText(kinds[sample.kind], { exact: true }) });
-      const count = await rows.count();
-      if (count === 1) found++;
-      else if (count > 1) ambiguous++;
-    }
-    await view.button("撤回读取权限").click();
-    await view.button("允许读取 Codex 会话").waitFor();
-  } finally {
-    await app.close();
-    const after = await captureCodexProfileMetadata(codexHome);
-    await writeFile(join(evidence, "after.json"), JSON.stringify(after), {
-      mode: 0o600,
-    });
-    const comparison = compareCodexProfileMetadata(before, after);
-    await writeFile(
-      join(evidence, "comparison.json"),
-      JSON.stringify(comparison),
-      {
-        mode: 0o600,
-      },
-    );
-    await rm(area, { recursive: true, force: true });
-    console.log(
-      `G3 样本 ${spec.samples.length} 条：唯一命中 ${found}，短 ID 歧义 ${ambiguous}。资料目录元数据守卫${comparison.pass ? "通过" : "未通过"}，新增 sqlite ${comparison.newSqliteFiles}。`,
-    );
-    if (!comparison.pass || found !== spec.samples.length) process.exitCode = 1;
-  }
+  const counts = report.samples.reduce<Record<string, number>>(
+    (total, decision) => ({ ...total, [decision]: (total[decision] ?? 0) + 1 }),
+    {},
+  );
+  console.log(
+    `G3 ${report.verdict}${report.reason ? `（${report.reason}）` : ""}：样本判定 ${JSON.stringify(counts)}；撤权清空 ${String(report.revokeCleared)}；观察到应用退出 ${String(report.appExitObserved)}；样本未变 ${String(report.sampleUnchanged)}；资料目录元数据 ${report.baseline?.verdict ?? "未取"}。`,
+  );
+  if (report.verdict !== "PASS") process.exitCode = 1;
 }
 
 const mode = process.argv.slice(2);
@@ -889,7 +1034,6 @@ if (mode.length > 1 || (mode.length === 1 && !realMode)) {
     console.log("G3 未执行。缺少私有样本、当次同意或默认来源条件。");
   } else {
     try {
-      await stat(specPath);
       await verifyG3(specPath);
     } catch {
       console.error("G3 未通过。请核对本次原生操作与会话目录的可见状态。");

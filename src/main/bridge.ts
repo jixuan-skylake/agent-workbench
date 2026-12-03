@@ -253,6 +253,8 @@ export class WorkbenchBridge {
 
   /** Main-only test hook. Resolve the bound sender's current document at
    * call time, including its live frame, trusted URL and capture state.
+   * Claude, and Codex for the G3 exact-identity check (P3 R1), are answered;
+   * the result is only a boolean and a 0/1 count, never an id or a row.
    */
   matchCatalogRootForTest(
     sender: Sender,
@@ -263,7 +265,7 @@ export class WorkbenchBridge {
     const state = this.#windows.get(sender);
     if (
       !state ||
-      source !== "claude-code" ||
+      (source !== "claude-code" && source !== "codex") ||
       this.#catalogStopped ||
       this.#captureLocks.has(source) ||
       !this.#catalogDocumentIsLive(sender, state)
