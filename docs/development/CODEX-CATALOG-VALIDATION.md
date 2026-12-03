@@ -9,7 +9,7 @@
 | 生产默认 | 关闭 | `realProfileApproved` 为 `false`。主进程只创建一个停用的 Codex 客户端用于退出屏障，不接入会话目录。Codex 卡片显示「此版本默认关闭 Codex 读取」，不能授权，不检查组件或 profile，也不启动进程。 |
 | G1 官方组件空 profile | 已验（限定范围） | 固定版本官方组件在合成空 profile 中的握手、空列表、坏游标、严格配置和退出行为。只证明接口与退出，不证明真实资料、网络为零或生产可用。 |
 | G2 合成候选 | 作者自检通过，独立 QA 待做 | 隐藏窗口、独立 userData、合成 home 与自有假进程。见下文命令。 |
-| G3 真实 profile | 待做 | 入口已准备，未运行。须先由两位具名的独立审查者对同一候选批准，并在原生授权框处取得本人对本次真实 profile 的同意。 |
+| G3 真实 profile | 待做 | 入口已准备，未运行。同一候选须由 Codex、Claude、Gemini 中的两方具名独立批准。本轮 Codex 接力候选须由真实 Claude 与 Gemini 分别补审。本人还须在原生授权框同意采用本次真实 profile。 |
 | G4 原端分类对照 | 待做 | 已有根、子孙、父关系和归档按原端独立样本对照；拿不到独立证据的分类记 NOT RUN。 |
 
 ## 读取范围与授权
@@ -57,7 +57,7 @@ node tests/ui/codex-catalog.spec.ts
 
 ## G3 准备（未运行）
 
-前置：同一精确候选通过两位具名审查者独立批准。本轮 Codex 接力候选须由真实 Claude 与 Gemini 补审。本人须在实际原生确认点同意采用本次真实 profile，且没有秘密输入或其它采集锁。当前终端须没有 `CI`、`CODEX_HOME`、`CODEX_SQLITE_HOME` 和 Playwright 调试变量。
+同一精确候选须由 Codex、Claude、Gemini 中的两方具名独立批准。本轮 Codex 接力候选须由真实 Claude 与 Gemini 分别补审。本人须在实际原生确认点同意采用本次真实 profile，且没有秘密输入或其它采集锁。当前终端须没有 `CI`、`CODEX_HOME`、`CODEX_SQLITE_HOME` 和 Playwright 调试变量。
 
 1. 协调者在私有目录准备 JSON，权限恰为 `0600`，当前用户拥有，不是链接，不超过 4 KiB。字段恰为 `format`（`agent-workbench-codex-g3-sample`）、`version`（`1`）、`projectPath`（获准项目已规范化的绝对路径）和 `samples`（1–8 条，各恰含 `threadId`、`updatedAt`（UTC ISO）、`archived`（`yes`/`no`）、`kind`（`session`/`fork`/`child`/`unknown`），均从独立原端记录取得）。任何层级出现重复键、多余字段或重复的会话 ID 都会使整份文件被拒绝。文件中没有批准、profile、二进制、命令或签名字段。完整 ID、路径和样本只留本机私有台账。
 2. 在专属终端执行 `WORKBENCH_CODEX_G3_SPEC=<文件> node tests/ui/codex-catalog.spec.ts --real`。入口先按共享严格契约校验并绑定样本字节的 SHA-256；样本无效时不读取任何资料元数据、不建证据目录，也不启动应用。随后取启动前元数据，不完整则不启动。入口新建私有测试区并写入运行记录，启动时传入 runId 与新的 launchId，主进程按上文同一运行绑定核对，再按同一 SHA-256 复核样本。窗口可见。本人在原生选择框中亲自选择获准目录，核对 Codex 授权框后亲自决定是否允许。入口还会确认主进程构造标记中的 SHA-256 与启动标识均属于本次启动。G3 使用自有应用句柄的退出与清理证据。合成子进程日志只由 G2 写入。

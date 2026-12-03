@@ -170,7 +170,10 @@ interface Launched {
   owned: OwnedApp;
 }
 
-/** Launch and reclaim a started-but-not-ready instance (PartialLaunchError). */
+/**
+ * Launch the app and attempt cleanup if readiness fails.
+ * PartialLaunchError reports whether cleanup observed the app's exit.
+ */
 async function launch(
   userData: string,
   extra: string[],

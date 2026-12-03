@@ -556,7 +556,7 @@ type JournalEntry =
  * run-as-node switch. No shell, no PATH lookup, never the official binary.
  * Journal lines carry this launch's id, a gapless counter n, and exactly one
  * terminal event per child. `append` is injectable for tests; a failed write
- * is counted and leaves a ".failed" sentinel (see the header).
+ * is counted, and the launcher attempts to write a ".failed" sentinel.
  */
 export function createSyntheticCodexConstruct(
   plan: Extract<CodexConstructPlan, { kind: "synthetic" }>,
