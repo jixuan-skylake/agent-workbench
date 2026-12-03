@@ -2,6 +2,16 @@
  * In-memory authorization and pagination for a document-owned project view.
  * Trusted ports resolve filesystem identity, obtain consent and read sanitized
  * metadata. The catalog has no process, storage, SDK or user-interface duties.
+ *
+ * Two read models share the same grant, generation and invalidation rules:
+ * - Claude: offset pages from listPage; a short page ends the walk.
+ * - Codex (only when the ports supply listCursorPage): an active lane then an
+ *   archived lane, each continued solely by the vendor's opaque nextCursor.
+ *   Short or empty pages with a cursor continue. Both lanes share one budget
+ *   of 80 pages and 2000 raw rows plus reserved parent keys. A repeated cursor
+ *   is a protocol violation. Native thread ids stay in this service; rows carry
+ *   random keys and parent references are mapped to (possibly reserved) keys.
+ * A failure of one source clears only that source's grant.
  */
 import { randomUUID } from "node:crypto";
 import type { DirectoryIdentity } from "../main/directories.js";
@@ -19,7 +29,6 @@ import {
   type CatalogFailureReason,
   type CatalogInvalidation,
   type CatalogPage,
-  type CatalogRow,
   type GrantCatalogOutcome,
   type OpenCatalogOutcome,
   type R,
@@ -27,12 +36,21 @@ import {
   type Source,
   type SourceState,
   type UnavailableReason,
+  type ClaudeCatalogRow,
+  type CodexCatalogRow,
+  isCatalogTimestamp,
 } from "../shared/catalog.js";
 import type { ErrorCode, Result } from "../shared/contracts.js";
+import {
+  isCodexCursor,
+  type CodexPosition,
+  type CodexProjectedThread,
+} from "./codex-protocol.js";
 
 const maxPages = 80;
 const maxRawRows = 2_000;
 const claude = "claude-code";
+const codex = "codex";
 
 export interface CatalogRootMatch {
   matched: boolean;
@@ -50,15 +68,41 @@ export interface SourceInstance {
   readonly inode: string;
 }
 
+/**
+ * Minimal, extensible identity of the Codex reader behind a grant. Only the
+ * pinned bundled CLI helper exists today; a future official client would add
+ * another kind rather than reuse this one. Discovery and launch are not here.
+ */
+export interface CodexReaderIdentity {
+  readonly kind: "bundled-cli";
+  readonly version: string;
+}
+
 export type SourcePreparation =
   | { available: false; reason: UnavailableReason }
-  | { available: true; sourceInstance: SourceInstance };
+  | {
+      available: true;
+      sourceInstance: SourceInstance;
+      /** Required for Codex, ignored for Claude. */
+      codexReader?: CodexReaderIdentity;
+    };
 
-export interface BoundScope extends ProjectScope {
+export interface ClaudeBoundScope extends ProjectScope {
   readonly source: "claude-code";
   readonly sourceInstance: Readonly<SourceInstance>;
   readonly allowedRead: "default-profile-project-roots";
 }
+
+/** The local profile still has a configRoot/device/inode instance. The grant
+ * covers only the indexed thread list of the exact bound directory. */
+export interface CodexBoundScope extends ProjectScope {
+  readonly source: "codex";
+  readonly sourceInstance: Readonly<SourceInstance>;
+  readonly codexReader: Readonly<CodexReaderIdentity>;
+  readonly allowedRead: "codex-bundled-helper-indexed-thread-list";
+}
+
+export type BoundScope = ClaudeBoundScope | CodexBoundScope;
 
 export interface ScopedRoot {
   uuid: string;
@@ -70,6 +114,16 @@ export interface ScopedPage {
   rawCount: number;
   rows: ScopedRoot[];
   excluded: number;
+}
+
+/** A projected Codex row as the trusted port returns it (see codex-protocol). */
+export type CodexScopedRow = CodexProjectedThread;
+
+export interface CodexScopedPage {
+  rawCount: number;
+  rows: CodexScopedRow[];
+  excluded: number;
+  nextCursor: string | null;
 }
 
 export interface CatalogPorts {
@@ -84,11 +138,19 @@ export interface CatalogPorts {
   ): Promise<"approved" | "cancelled" | "scope-unverified">;
   verifyScope(scope: BoundScope): Promise<CatalogFailureReason | null>;
   listPage(
-    scope: BoundScope,
+    scope: ClaudeBoundScope,
     offset: number,
     limit: number,
     signal: AbortSignal,
   ): R<ScopedPage>;
+  /** Optional Codex reader. Without it Codex stays at its fixed unavailable
+   * state and can never be granted. position is the lane and vendor cursor. */
+  listCursorPage?(
+    scope: CodexBoundScope,
+    position: CodexPosition,
+    limit: number,
+    signal: AbortSignal,
+  ): R<CodexScopedPage>;
   invalidate(owner: symbol, notice: CatalogInvalidation): void;
 }
 
@@ -99,6 +161,18 @@ type Transition = {
   >;
 }[SourceState["status"]];
 
+/** Codex-only walk state. Cleared with its snapshot on every new generation. */
+interface CodexWalk {
+  /** Next position to request, or null after the archived lane ended. */
+  next: CodexPosition | null;
+  /** lane + cursor pairs already returned, to reject repeats and cycles. */
+  seen: Set<string>;
+  /** Keys handed out for parents that have not been loaded yet. */
+  reserved: Map<string, string>;
+  /** Accepted direct edges child -> parent, used to refuse cycles. */
+  parents: Map<string, string>;
+}
+
 interface Snapshot {
   /** One entry per accepted root, never the provider's original API object. */
   rootKeys: Map<string, string>;
@@ -106,6 +180,7 @@ interface Snapshot {
   continuation: string | null;
   scannedPages: number;
   rawRows: number;
+  codex?: CodexWalk;
 }
 
 interface PendingRead {
@@ -178,8 +253,8 @@ function failedState(reason: CatalogFailureReason): Transition {
   }
 }
 
-function initialState(source: Source): SourceState {
-  if (source === claude) {
+function initialState(source: Source, codexReadable: boolean): SourceState {
+  if (source === claude || (source === codex && codexReadable)) {
     return { source, status: "ungranted", reason: null, revision: 0 };
   }
   return {
@@ -190,20 +265,34 @@ function initialState(source: Source): SourceState {
   };
 }
 
-function snapshot(): Snapshot {
+function snapshot(source: Source): Snapshot {
   return {
     rootKeys: new Map(),
     issued: new Set(),
     continuation: null,
     scannedPages: 0,
     rawRows: 0,
+    ...(source === codex
+      ? {
+          codex: {
+            next: { lane: "active", cursor: null },
+            seen: new Set(),
+            reserved: new Map(),
+            parents: new Map(),
+          },
+        }
+      : {}),
   };
 }
 
 function discardSnapshot(source: SourceRuntime): void {
-  // A cancelled operation may still await its port. Clear its old maps now.
+  // A cancelled operation may still await its port. Clear its old maps now,
+  // including Codex reservations, so a late page cannot revive old keys.
   source.snapshot?.rootKeys.clear();
   source.snapshot?.issued.clear();
+  source.snapshot?.codex?.seen.clear();
+  source.snapshot?.codex?.reserved.clear();
+  source.snapshot?.codex?.parents.clear();
   source.snapshot = undefined;
 }
 
@@ -282,18 +371,115 @@ export function readSourcePage(
   }
 }
 
-function isCatalogTimestamp(value: unknown): value is string {
+const codexRowShapes: ReadonlyArray<
+  readonly [CodexScopedRow["kind"], CodexScopedRow["relation"], boolean]
+> = [
+  ["session", "none", false],
+  ["fork", "forked-from", true],
+  ["child", "parent", true],
+  ["child", "parent-unknown", false],
+  ["unknown", "parent-unknown", false],
+];
+
+/** Copy a Codex port page after enforcing exact fields, coherent relations,
+ * balanced counts and a well-formed vendor cursor. Native ids stay internal. */
+export function readCodexSourcePage(
+  input: unknown,
+  limit: number,
+): CodexScopedPage | undefined {
+  try {
+    const page = readCatalogFields(input, [
+      "rawCount",
+      "rows",
+      "excluded",
+      "nextCursor",
+    ]);
+    if (!page) return;
+    const { rawCount, rows: projected, excluded, nextCursor } = page;
+    if (
+      typeof rawCount !== "number" ||
+      !Number.isSafeInteger(rawCount) ||
+      rawCount < 0 ||
+      rawCount > limit ||
+      typeof excluded !== "number" ||
+      !Number.isSafeInteger(excluded) ||
+      excluded < 0 ||
+      (nextCursor !== null && !isCodexCursor(nextCursor)) ||
+      !Array.isArray(projected) ||
+      projected.length + excluded !== rawCount ||
+      Object.getPrototypeOf(projected) !== Array.prototype ||
+      Reflect.ownKeys(projected).length !== projected.length + 1
+    )
+      return;
+
+    const rows: CodexScopedRow[] = [];
+    for (let index = 0; index < projected.length; index++) {
+      const entry = Object.getOwnPropertyDescriptor(projected, index);
+      if (!entry?.enumerable || !Object.hasOwn(entry, "value")) return;
+      const row = readCatalogFields(entry.value, [
+        "uuid",
+        "updatedAt",
+        "kind",
+        "relation",
+        "parentUuid",
+      ]);
+      if (!row) return;
+      const { uuid, updatedAt, kind, relation, parentUuid } = row;
+      if (
+        !isCatalogUuid(uuid) ||
+        !isCatalogTimestamp(updatedAt) ||
+        (parentUuid !== null && !isCatalogUuid(parentUuid))
+      )
+        return;
+      const shape = codexRowShapes.find(
+        ([k, r, hasParent]) =>
+          k === kind && r === relation && hasParent === (parentUuid !== null),
+      );
+      if (!shape) return;
+      rows.push({
+        uuid: uuid.toLowerCase(),
+        updatedAt,
+        kind: shape[0],
+        relation: shape[1],
+        parentUuid: parentUuid === null ? null : parentUuid.toLowerCase(),
+      });
+    }
+    return { rawCount, rows, excluded, nextCursor };
+  } catch {
+    // A malformed direct port can throw from reflection. Publish no part of it.
+  }
+}
+
+function isCodexReader(value: unknown): value is CodexReaderIdentity {
+  const reader = readCatalogFields(value, ["kind", "version"]);
   return (
-    typeof value === "string" &&
-    value.length <= 27 &&
-    Number.isFinite(Date.parse(value)) &&
-    new Date(value).toISOString() === value
+    reader?.kind === "bundled-cli" &&
+    typeof reader.version === "string" &&
+    /^[!-~]{1,64}$/.test(reader.version)
   );
+}
+
+/** True if adding child -> parent would close a cycle among accepted edges. */
+function closesCycle(
+  parents: ReadonlyMap<string, string>,
+  child: string,
+  parent: string,
+): boolean {
+  let current: string | undefined = parent;
+  // Each accepted edge is visited at most once; the map is acyclic by
+  // construction, so the walk ends within parents.size + 1 steps.
+  for (let steps = 0; current !== undefined && steps <= parents.size; steps++) {
+    if (current === child) return true;
+    current = parents.get(current);
+  }
+  return false;
 }
 
 export class Catalog {
   readonly #documents = new Map<symbol, DocumentState>();
   readonly #pageSize: 1 | 25;
+  /** Fixed at construction: Codex is grantable only with a cursor port. */
+  readonly #codexReadable: boolean;
 
   constructor(
     private readonly ports: CatalogPorts,
@@ -303,6 +489,7 @@ export class Catalog {
       throw new RangeError("Catalog pages must contain 25 rows (1 in tests).");
     }
     this.#pageSize = pageSize;
+    this.#codexReadable = typeof ports.listCursorPage === "function";
   }
 
   /** Advance the document navigation waterline before resolving any project. */
@@ -351,7 +538,10 @@ export class Catalog {
       sources: new Map(
         CATALOG_SOURCES.map((source) => [
           source,
-          { state: initialState(source), revocations: 0 },
+          {
+            state: initialState(source, this.#codexReadable),
+            revocations: 0,
+          },
         ]),
       ),
     };
@@ -403,7 +593,8 @@ export class Catalog {
     const view = this.#view(owner, input.value.viewId);
     const runtime = view?.sources.get(input.value.source);
     if (!view || !runtime) return forbidden();
-    if (input.value.source !== claude || runtime.scope) {
+    const source = input.value.source;
+    if (!this.#grantable(source) || runtime.scope) {
       return success({
         granted: runtime.scope !== undefined,
         state: { ...runtime.state },
@@ -446,7 +637,7 @@ export class Catalog {
     let abandoned = obsolete();
     if (abandoned) return abandoned;
     const prepared = await settle<Result<SourcePreparation>>(
-      () => this.ports.prepareSource(view.project, claude, preparation.signal),
+      () => this.ports.prepareSource(view.project, source, preparation.signal),
       sourceError(),
     );
     abandoned = obsolete();
@@ -456,12 +647,30 @@ export class Catalog {
     if (!prepared.value.available)
       return finish(catalogFailureReason(prepared.value.reason));
 
-    const scope: BoundScope = Object.freeze({
-      ...view.project,
-      source: claude,
-      sourceInstance: Object.freeze({ ...prepared.value.sourceInstance }),
-      allowedRead: "default-profile-project-roots",
-    });
+    let scope: BoundScope;
+    if (source === codex) {
+      // A Codex grant names the reader it was prepared for. Without a
+      // recognized identity the endpoint is unproven and no dialog is shown.
+      const reader: unknown = prepared.value.codexReader;
+      if (!isCodexReader(reader)) return finish("endpoint-unavailable");
+      scope = Object.freeze({
+        ...view.project,
+        source: codex,
+        sourceInstance: Object.freeze({ ...prepared.value.sourceInstance }),
+        codexReader: Object.freeze({
+          kind: reader.kind,
+          version: reader.version,
+        }),
+        allowedRead: "codex-bundled-helper-indexed-thread-list",
+      });
+    } else {
+      scope = Object.freeze({
+        ...view.project,
+        source: claude,
+        sourceInstance: Object.freeze({ ...prepared.value.sourceInstance }),
+        allowedRead: "default-profile-project-roots",
+      });
+    }
     const before = await this.#verify(scope);
     abandoned = obsolete();
     if (abandoned) return abandoned;
@@ -492,13 +701,12 @@ export class Catalog {
     const view = this.#view(owner, input.value.viewId);
     const runtime = view?.sources.get(input.value.source);
     if (!view || !runtime) return forbidden();
-    const state =
-      input.value.source === claude
-        ? this.#clear(owner, view, runtime, {
-            status: "ungranted",
-            reason: null,
-          })
-        : { ...runtime.state };
+    const state = this.#grantable(input.value.source)
+      ? this.#clear(owner, view, runtime, {
+          status: "ungranted",
+          reason: null,
+        })
+      : { ...runtime.state };
     return success({ state });
   }
 
@@ -519,7 +727,7 @@ export class Catalog {
     let current = runtime.snapshot;
     if (token === null) {
       discardSnapshot(runtime);
-      current = snapshot();
+      current = snapshot(target.source);
       runtime.snapshot = current;
     } else {
       if (!current?.issued.has(token)) return forbidden();
@@ -568,6 +776,11 @@ export class Catalog {
       runtime.state.status === "partial" &&
       runtime.snapshot?.rootKeys.has(expectedUuid.toLowerCase()) === true;
     return { matched, count: matched ? 1 : 0 };
+  }
+
+  /** Claude is always grantable; Codex only with a cursor port; others never. */
+  #grantable(source: Source): boolean {
+    return source === claude || (source === codex && this.#codexReadable);
   }
 
   #view(owner: symbol, id: string): View | undefined {
@@ -688,6 +901,16 @@ export class Catalog {
     abandoned = obsolete();
     if (abandoned) return abandoned;
     if (before) return interrupted(before);
+    if (scope.source === codex)
+      return this.#fetchCodexPage(
+        view,
+        runtime,
+        scope,
+        current,
+        operation,
+        obsolete,
+        interrupted,
+      );
 
     // Only raw source rows advance offset, even if nothing becomes visible.
     const result = await settle<Result<ScopedPage>>(
@@ -716,7 +939,7 @@ export class Catalog {
     const overlapsEarlierPage = page.rows.some(({ uuid }) =>
       current.rootKeys.has(uuid.toLowerCase()),
     );
-    const rows: CatalogRow[] = [];
+    const rows: ClaudeCatalogRow[] = [];
     for (const row of page.rows) {
       const uuid = row.uuid.toLowerCase();
       if (current.rootKeys.has(uuid)) continue;
@@ -741,6 +964,135 @@ export class Catalog {
     runtime.pending = undefined;
     changeState(runtime, {
       status: "partial",
+      reason: budget
+        ? "budget"
+        : overlapsEarlierPage
+          ? "changed-while-paging"
+          : "partial-coverage",
+    });
+
+    return success({
+      viewId: view.id,
+      state: { ...runtime.state },
+      rows,
+      observedAt: new Date().toISOString(),
+      continuation: current.continuation,
+      coverage: coverage(current, page.rawCount, page.excluded, duplicate),
+    });
+  }
+  /**
+   * Codex page: request the walk's current position, then continue only from
+   * the vendor's nextCursor. A null cursor ends the active lane (switch to the
+   * archived lane from no cursor) or the whole walk. A repeated lane/cursor
+   * pair is a violation and ends this grant without publishing the page.
+   */
+  async #fetchCodexPage(
+    view: View,
+    runtime: SourceRuntime,
+    scope: CodexBoundScope,
+    current: Snapshot,
+    operation: PendingRead,
+    obsolete: () => Result<never> | undefined,
+    interrupted: (reason: CatalogFailureReason) => Result<CatalogPage>,
+  ): R<CatalogPage> {
+    const walk = current.codex;
+    const position = walk?.next;
+    const listCursorPage = this.ports.listCursorPage?.bind(this.ports);
+    if (!walk || !position || !listCursorPage)
+      return interrupted("source-error");
+
+    const result = await settle<Result<CodexScopedPage>>(
+      () =>
+        listCursorPage(
+          scope,
+          position,
+          this.#pageSize,
+          operation.controller.signal,
+        ),
+      sourceError(),
+    );
+    let abandoned = obsolete();
+    if (abandoned) return abandoned;
+    const after = await this.#verify(scope);
+    abandoned = obsolete();
+    if (abandoned) return abandoned;
+    if (after) return interrupted(after);
+    if (!result.ok)
+      return interrupted(catalogFailureReason(result.error.reason));
+    const page = readCodexSourcePage(result.value, this.#pageSize);
+    if (!page) return interrupted("invalid-response");
+
+    // The vendor cursor alone decides continuation; page length never does.
+    let next: CodexPosition | null;
+    if (page.nextCursor === null) {
+      next =
+        position.lane === "active" ? { lane: "archived", cursor: null } : null;
+    } else {
+      const seenKey = `${position.lane}\n${page.nextCursor}`;
+      if (page.nextCursor === position.cursor || walk.seen.has(seenKey))
+        return interrupted("invalid-response");
+      walk.seen.add(seenKey);
+      next = { lane: position.lane, cursor: page.nextCursor };
+    }
+
+    const overlapsEarlierPage = page.rows.some(({ uuid }) =>
+      current.rootKeys.has(uuid),
+    );
+    const archived = position.lane === "archived" ? "yes" : "no";
+    const rows: CodexCatalogRow[] = [];
+    for (const row of page.rows) {
+      const { uuid } = row;
+      if (current.rootKeys.has(uuid)) continue;
+      // A parent that arrives after its child keeps the key reserved for it.
+      const key = walk.reserved.get(uuid) ?? randomUUID();
+      walk.reserved.delete(uuid);
+      current.rootKeys.set(uuid, key);
+
+      let { kind, relation } = row;
+      let parentKey: string | null = null;
+      const parent = row.parentUuid;
+      if (parent !== null) {
+        if (parent === uuid || closesCycle(walk.parents, uuid, parent)) {
+          // Self reference or a cycle is not a proven tree edge.
+          kind = "unknown";
+          relation = "parent-unknown";
+        } else {
+          parentKey =
+            current.rootKeys.get(parent) ?? walk.reserved.get(parent) ?? null;
+          if (parentKey === null) {
+            parentKey = randomUUID();
+            walk.reserved.set(parent, parentKey);
+          }
+          walk.parents.set(uuid, parent);
+        }
+      }
+      rows.push({
+        key,
+        displayLabel: `${uuid.slice(0, 8)} · ${current.rootKeys.size}`,
+        updatedAt: row.updatedAt,
+        archived,
+        kind,
+        relation,
+        parentKey,
+      });
+    }
+    current.scannedPages++;
+    current.rawRows += page.rawCount;
+    walk.next = next;
+    const duplicate = page.rows.length - rows.length;
+    // Reserved parent keys occupy the same bounded row budget.
+    const budget =
+      current.scannedPages >= maxPages ||
+      current.rawRows + walk.reserved.size >= maxRawRows;
+    if (!budget && next !== null) {
+      current.continuation = randomUUID();
+      current.issued.add(current.continuation);
+    }
+    runtime.pending = undefined;
+    changeState(runtime, {
+      status: "partial",
+      // The public reason table has no index-end entry yet; the end of both
+      // lanes is reported as partial coverage with no continuation.
       reason: budget
         ? "budget"
         : overlapsEarlierPage

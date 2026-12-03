@@ -21,6 +21,7 @@ import {
   catalogServiceUnavailable,
   type CatalogSourceAdapter,
   type CatalogWindow,
+  type CodexCatalogSourceAdapter,
 } from "./catalog-ports.js";
 import type { CoordinatorClient, ReceiptValue } from "./coordinator-client.js";
 import {
@@ -145,6 +146,9 @@ export class WorkbenchBridge {
     private readonly trustedURL: string,
     private readonly catalogOptions: {
       sourceAdapter?: CatalogSourceAdapter;
+      /** Optional Codex reader. Production does not pass one yet, so Codex
+       * keeps its fixed unavailable state and no source is enabled silently. */
+      codexAdapter?: CodexCatalogSourceAdapter;
       pageSize?: 1 | 25;
     } = {},
   ) {}
@@ -165,6 +169,8 @@ export class WorkbenchBridge {
       {
         confirmRead: (scope) =>
           window?.confirmRead(scope) ?? Promise.resolve("cancelled"),
+        confirmCodexRead: (scope) =>
+          window?.confirmCodexRead?.(scope) ?? Promise.resolve("cancelled"),
         sendInvalidation: (notice) =>
           window?.sendInvalidation({
             ...notice,
@@ -179,6 +185,7 @@ export class WorkbenchBridge {
             ? "capture-locked"
             : null,
       this.catalogOptions.sourceAdapter,
+      this.catalogOptions.codexAdapter,
     );
     const state: WindowOwner = {
       owner,

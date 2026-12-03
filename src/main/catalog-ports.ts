@@ -2,11 +2,20 @@
  * Mac catalog ports keep the registered directory and native confirmation in
  * main. A trusted source adapter may provide profile identity and page reads.
  * Opening a catalog performs no profile lookups or vendor reads.
+ *
+ * Codex wiring is optional and separate from the Claude adapter. Without a
+ * Codex adapter the ports expose no cursor reader, so the core keeps Codex at
+ * its fixed unavailable state. Codex consent goes only to a Codex-specific
+ * window confirmation; if the window has none, the grant is cancelled rather
+ * than shown under the Claude wording.
  */
 import type {
   BoundScope,
   CatalogPorts,
+  ClaudeBoundScope,
+  CodexBoundScope,
   ProjectScope,
+  SourcePreparation,
 } from "../catalog/catalog.js";
 import type {
   CatalogFailureReason,
@@ -22,6 +31,17 @@ export type CatalogSourceAdapter = Pick<
   CatalogPorts,
   "prepareSource" | "verifyScope" | "listPage"
 >;
+
+/** A trusted Codex reader (the main-process helper client, later package).
+ * It receives only Codex scopes and never a renderer-chosen profile. */
+export interface CodexCatalogSourceAdapter {
+  prepareSource(
+    project: ProjectScope,
+    signal: AbortSignal,
+  ): Promise<Result<SourcePreparation>>;
+  verifyScope(scope: CodexBoundScope): ReturnType<CatalogPorts["verifyScope"]>;
+  listCursorPage: NonNullable<CatalogPorts["listCursorPage"]>;
+}
 
 /** Bind per-document ports to the sole app-lifetime Claude client. The core
  * supplies its frozen grant and operation signal; a window cannot pick a
@@ -41,7 +61,12 @@ export function createClaudeSourceAdapter(
 
 export interface CatalogWindow {
   isLive(): boolean;
-  confirmRead(scope: BoundScope): ReturnType<CatalogPorts["confirmRead"]>;
+  /** The existing Claude consent sheet. It never receives a Codex scope. */
+  confirmRead(scope: ClaudeBoundScope): ReturnType<CatalogPorts["confirmRead"]>;
+  /** Optional Codex consent. Absent means every Codex grant is cancelled. */
+  confirmCodexRead?(
+    scope: CodexBoundScope,
+  ): ReturnType<CatalogPorts["confirmRead"]>;
   sendInvalidation(notice: CatalogInvalidation): void;
 }
 
@@ -64,17 +89,40 @@ const sourceUnavailable = {
 } as const;
 
 export class MacCatalogPorts implements CatalogPorts {
+  /** Present only when a Codex adapter is wired; its absence is the signal
+   * the core uses to keep Codex ungrantable. */
+  readonly listCursorPage?: NonNullable<CatalogPorts["listCursorPage"]>;
+
   constructor(
     private readonly coordinator: Pick<CoordinatorClient, "call">,
     private readonly owner: symbol,
     private readonly window: Pick<
       CatalogWindow,
-      "confirmRead" | "sendInvalidation"
+      "confirmRead" | "confirmCodexRead" | "sendInvalidation"
     >,
     private readonly live: () => boolean,
     private readonly blocked: (source: Source) => CatalogFailureReason | null,
     private readonly sourceAdapter?: CatalogSourceAdapter,
-  ) {}
+    private readonly codexAdapter?: CodexCatalogSourceAdapter,
+  ) {
+    if (codexAdapter) {
+      this.listCursorPage = async (scope, position, limit, signal) => {
+        const blocked = this.blocked(scope.source);
+        if (blocked)
+          return {
+            ok: false,
+            error: {
+              code: "SERVICE_UNAVAILABLE",
+              message: "当前来源无法读取。",
+              reason: blocked,
+            },
+          };
+        if (signal.aborted || scope.source !== "codex")
+          return sourceUnavailable;
+        return codexAdapter.listCursorPage(scope, position, limit, signal);
+      };
+    }
+  }
 
   async describeProject(projectId: string): Promise<Result<ProjectScope>> {
     const result = await this.coordinator.call("getProject", { projectId });
@@ -112,11 +160,16 @@ export class MacCatalogPorts implements CatalogPorts {
           reason: blocked,
         },
       };
-    if (!this.sourceAdapter || signal.aborted)
-      return {
-        ok: true,
-        value: { available: false, reason: "not-integrated" },
-      };
+    const notIntegrated = {
+      ok: true,
+      value: { available: false, reason: "not-integrated" },
+    } as const;
+    if (signal.aborted) return notIntegrated;
+    if (source === "codex")
+      return this.codexAdapter
+        ? this.codexAdapter.prepareSource(project, signal)
+        : notIntegrated;
+    if (!this.sourceAdapter) return notIntegrated;
     return this.sourceAdapter.prepareSource(project, source, signal);
   }
 
@@ -124,6 +177,8 @@ export class MacCatalogPorts implements CatalogPorts {
     scope: BoundScope,
   ): ReturnType<CatalogPorts["confirmRead"]> {
     if (this.blocked(scope.source)) return "cancelled";
+    if (scope.source === "codex")
+      return this.window.confirmCodexRead?.(scope) ?? "cancelled";
     return this.window.confirmRead(scope);
   }
 
@@ -136,13 +191,19 @@ export class MacCatalogPorts implements CatalogPorts {
       return "scope-unverified";
     const blockedAfterStat = this.blocked(scope.source);
     if (blockedAfterStat) return blockedAfterStat;
-    if (!this.sourceAdapter) return "not-integrated";
-    const reason = await this.sourceAdapter.verifyScope(scope);
+    const reason =
+      scope.source === "codex"
+        ? this.codexAdapter
+          ? await this.codexAdapter.verifyScope(scope)
+          : "not-integrated"
+        : this.sourceAdapter
+          ? await this.sourceAdapter.verifyScope(scope)
+          : "not-integrated";
     return this.blocked(scope.source) ?? reason;
   }
 
   async listPage(
-    scope: BoundScope,
+    scope: ClaudeBoundScope,
     offset: number,
     limit: number,
     signal: AbortSignal,
@@ -157,7 +218,8 @@ export class MacCatalogPorts implements CatalogPorts {
           reason: blocked,
         },
       };
-    if (!this.sourceAdapter || signal.aborted) return sourceUnavailable;
+    if (!this.sourceAdapter || signal.aborted || scope.source !== "claude-code")
+      return sourceUnavailable;
     return this.sourceAdapter.listPage(scope, offset, limit, signal);
   }
 
