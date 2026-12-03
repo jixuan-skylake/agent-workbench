@@ -32,8 +32,10 @@ export type CatalogSourceAdapter = Pick<
   "prepareSource" | "verifyScope" | "listPage"
 >;
 
-/** A trusted Codex reader (the main-process helper client, later package).
- * It receives only Codex scopes and never a renderer-chosen profile.
+/** A trusted Codex reader: the main-process CodexCatalogClient. main wires
+ * it only for a gated synthetic or G3 candidate construct (production keeps
+ * it unwired). It receives only Codex scopes and never a renderer-chosen
+ * profile, command or binary.
  * listCursorPage's signal is the core's per-snapshot read-session signal (see
  * CatalogPorts.listCursorPage): the same object for every page of one session,
  * aborted when that session ends even if no page is in flight. These ports

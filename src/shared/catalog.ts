@@ -15,8 +15,12 @@ export type Source = (typeof CATALOG_SOURCES)[number];
 export type R<T> = Promise<Result<T>>;
 export type Archived = "yes" | "no" | "unknown";
 
+// "disabled" is published only by main for a source whose reader is
+// deliberately not wired in this build (Codex by default). The portable core
+// never produces it, and it is valid only with the "unavailable" status.
 const reasonsByStatus = {
   unavailable: [
+    "disabled",
     "not-integrated",
     "endpoint-unavailable",
     "sdk-unavailable",
@@ -44,7 +48,12 @@ export type SourceReason = Exclude<
   SourceStatusReasons[SourceStatus][number],
   null
 >;
-export type UnavailableReason = SourceStatusReasons["unavailable"][number];
+/** Unavailable causes a trusted port or the core may report. "disabled" is
+ * publish-only (main, initial observation) and is never a failure cause. */
+export type UnavailableReason = Exclude<
+  SourceStatusReasons["unavailable"][number],
+  "disabled"
+>;
 export type CatalogFailureReason =
   | UnavailableReason
   | "capture-locked"
@@ -178,7 +187,10 @@ function isSequence(value: unknown): value is number {
 export function catalogFailureReason(reason: unknown): CatalogFailureReason {
   if (reason === "capture-locked") return reason;
   return (
-    reasonsByStatus.unavailable.find((entry) => entry === reason) ??
+    reasonsByStatus.unavailable.find(
+      (entry): entry is UnavailableReason =>
+        entry !== "disabled" && entry === reason,
+    ) ??
     reasonsByStatus.interrupted.find((entry) => entry === reason) ??
     "source-error"
   );

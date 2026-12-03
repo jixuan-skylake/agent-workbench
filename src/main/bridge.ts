@@ -147,8 +147,9 @@ export class WorkbenchBridge {
     private readonly trustedURL: string,
     private readonly catalogOptions: {
       sourceAdapter?: CatalogSourceAdapter;
-      /** Optional Codex reader. Production does not pass one yet, so Codex
-       * keeps its fixed unavailable state and no source is enabled silently. */
+      /** Optional Codex reader. main passes one only for a gated test or
+       * G3 candidate construct; production passes none, so Codex is
+       * published as "disabled" and no source is enabled silently. */
       codexAdapter?: CodexCatalogSourceAdapter;
       pageSize?: 1 | 25;
     } = {},
@@ -288,6 +289,16 @@ export class WorkbenchBridge {
   }
 
   #publishedState(state: SourceState): SourceState {
+    // Without a Codex reader the core keeps Codex at its fixed initial
+    // unavailable state. Name the real cause: the reader is deliberately off
+    // in this build, not an endpoint failure. Same revision, nothing new.
+    if (
+      state.source === "codex" &&
+      !this.catalogOptions.codexAdapter &&
+      state.status === "unavailable" &&
+      state.reason === "endpoint-unavailable"
+    )
+      return { ...state, reason: "disabled" };
     // The portable core starts the supported Claude grant flow at ungranted.
     // In this build the adapter is optional. Reflect the actual integration
     // status from the first observation, without fabricating any revision.

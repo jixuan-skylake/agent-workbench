@@ -934,3 +934,20 @@ ul {
   background: var(--accent-wash);
   border-block-end-color: var(--accent);
 }
+/* Codex rows: the verified kind sits inside the row; the relation (text or a
+   locate action for a loaded parent) sits under it, never nested in it. */
+.catalog-kind {
+  color: var(--ink);
+}
+.catalog-relation {
+  display: block;
+  padding-inline-start: 12px;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.catalog-roots button.catalog-locate {
+  width: auto;
+  border-width: 0;
+  color: var(--accent);
+  text-decoration: underline;
+}

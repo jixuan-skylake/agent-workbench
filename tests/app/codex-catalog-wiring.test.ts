@@ -184,10 +184,12 @@ afterEach(async () => {
 it("keeps Codex at its fixed unavailable state when no Codex adapter is wired", async () => {
   const b = start();
   const { sources, codex } = await open(b);
+  // P3: main publishes the fixed initial state under its real cause, the
+  // reader being deliberately off in this build (same revision, no change).
   expect(sources[0]).toEqual({
     source: "codex",
     status: "unavailable",
-    reason: "endpoint-unavailable",
+    reason: "disabled",
     revision: 0,
   });
   expect(

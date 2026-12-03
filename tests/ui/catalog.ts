@@ -48,7 +48,7 @@ export async function publicCatalogPreservesCoordinator(
       name === "Claude Code" && process.platform === "darwin"
         ? "尚未允许读取"
         : name === "Codex"
-          ? "官方读取端点不可用"
+          ? "此版本默认关闭 Codex 读取"
           : "读取入口尚未接入";
     assert.equal(await source.getByRole("status").innerText(), status);
   }

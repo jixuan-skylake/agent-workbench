@@ -3,6 +3,16 @@
  * registered sandboxed windows. Project roots are never used as application
  * working directories. SQLite and provider processes stay outside this window
  * and no public endpoint can launch a command or read a project file.
+ *
+ * Codex catalog (P3): exactly one CodexCatalogClient per launch. Production
+ * builds it disabled (realProfileApproved is false) and does not wire it into
+ * the bridge, so Codex is shown as "disabled" and nothing is inspected or
+ * started; it still joins the Quit barrier. Only the strict test gate in
+ * codex-catalog-mode.ts can select the synthetic G2 construct or the prepared
+ * G3 candidate; a renderer or IPC can never choose a profile, command or
+ * binary. Codex consent uses its own native sheet, a lost Codex reader clears
+ * only its own grant, and Quit completes only after every owned process
+ * (coordinator, Claude utility, Codex helper) has actually exited.
  */
 import {
   app,
@@ -15,11 +25,22 @@ import {
 import { mkdir } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { methods, WorkbenchBridge } from "./bridge.js";
+import { ClaudeCatalogClient } from "./claude-catalog-client.js";
 import {
-  ClaudeCatalogClient,
-  closeCatalogUtilities,
-} from "./claude-catalog-client.js";
-import { createClaudeSourceAdapter } from "./catalog-ports.js";
+  createClaudeSourceAdapter,
+  createCodexSourceAdapter,
+  type CodexCatalogSourceAdapter,
+} from "./catalog-ports.js";
+import { CodexCatalogClient } from "./codex-catalog-client.js";
+import {
+  closeOwnedCatalogProcesses,
+  codexConsentOptions,
+  readCodexG3Spec,
+  readSyntheticCodexFixture,
+  restrictCodexAdapterToProject,
+  selectCodexCatalogMode,
+  syntheticCodexClientOptions,
+} from "./codex-catalog-mode.js";
 import { CoordinatorClient } from "./coordinator-client.js";
 import { DirectoryLeases } from "./directories.js";
 import { loadRendererResources } from "./resources.js";
@@ -50,6 +71,17 @@ const claudeCatalog = new ClaudeCatalogClient((env) =>
     serviceName: "Agent Workbench local catalog",
   }),
 );
+// Real-profile Codex reads stay off until the final dual review and the
+// user's consent to this real profile. Flipping this is a reviewed change.
+const realProfileApproved = false;
+const codexMode = selectCodexCatalogMode({
+  isPackaged: app.isPackaged,
+  nodeEnv: process.env.NODE_ENV,
+  testUserData,
+  argv: process.argv,
+});
+// Assigned once in start(), before any window or utility exists.
+let codexCatalog: CodexCatalogClient | undefined;
 let sealCatalog: (() => void) | undefined;
 let shuttingDown = false;
 let closingUtilities = false;
@@ -100,6 +132,20 @@ function lockWindow(window: BrowserWindow, bridge: WorkbenchBridge): void {
               buttons: ["取消", "允许读取根会话"],
               defaultId: 0,
               cancelId: 0,
+            });
+            return answer.response === 1 ? "approved" : "cancelled";
+          } finally {
+            confirmingCatalog = false;
+          }
+        },
+        async confirmCodexRead(scope) {
+          // Same per-window guard: one native sheet at a time, any source.
+          if (confirmingCatalog || window.isDestroyed()) return "cancelled";
+          confirmingCatalog = true;
+          try {
+            // Codex-only wording; cancel is the default and the cancel id.
+            const answer = await dialog.showMessageBox(window, {
+              ...codexConsentOptions(scope),
             });
             return answer.response === 1 ? "approved" : "cancelled";
           } finally {
@@ -176,10 +222,73 @@ function createWindow(bridge: WorkbenchBridge, entryURL: string): void {
   });
 }
 
+/**
+ * Build the launch's single Codex client and, only for an enabled construct,
+ * its adapter. Any failed gate input (fixture, spec or work root) leaves the
+ * disabled client and no adapter: fail closed, never a weaker construct.
+ */
+async function createCodexCatalog(userData: string): Promise<{
+  client: CodexCatalogClient;
+  adapter?: CodexCatalogSourceAdapter;
+}> {
+  const clientVersion = app.getVersion();
+  const workRoot = join(userData, "codex-catalog");
+  const disabled = () => ({
+    client: new CodexCatalogClient({ enabled: false, clientVersion, workRoot }),
+  });
+  // The client re-checks owner and 0700 before every launch.
+  const prepareWorkRoot = () =>
+    mkdir(workRoot, { mode: 0o700 }).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => error.code === "EEXIST",
+    );
+  if (codexMode.kind === "synthetic") {
+    const fixture = await readSyntheticCodexFixture(codexMode);
+    if (!fixture || !(await prepareWorkRoot())) return disabled();
+    const client = new CodexCatalogClient(
+      syntheticCodexClientOptions(fixture, { clientVersion, workRoot }),
+    );
+    return { client, adapter: createCodexSourceAdapter(client) };
+  }
+  if (codexMode.kind === "g3-candidate") {
+    // Real pinned component, default profile and unchanged identity gate,
+    // restricted to the spec's single project; consent stays native.
+    const spec = await readCodexG3Spec(codexMode.specPath);
+    if (!spec || !(await prepareWorkRoot())) return disabled();
+    const client = new CodexCatalogClient({
+      enabled: true,
+      clientVersion,
+      workRoot,
+    });
+    return {
+      client,
+      adapter: restrictCodexAdapterToProject(
+        createCodexSourceAdapter(client),
+        spec.projectPath,
+      ),
+    };
+  }
+  if (!realProfileApproved || !(await prepareWorkRoot())) return disabled();
+  const client = new CodexCatalogClient({
+    enabled: true,
+    clientVersion,
+    workRoot,
+  });
+  return { client, adapter: createCodexSourceAdapter(client) };
+}
+
 async function start(): Promise<void> {
   const userData = app.getPath("userData");
   await mkdir(userData, { recursive: true, mode: 0o700 });
   if (shuttingDown) return;
+  const codex = await createCodexCatalog(userData);
+  codexCatalog = codex.client;
+  if (shuttingDown) return;
+  if (testMode)
+    console.info(
+      "[workbench] codex catalog",
+      codex.adapter ? codexMode.kind : "off",
+    );
 
   // Resolve both the trusted IPC origin and resource policy once from
   // the same publication. A later build cannot retarget a live app.
@@ -238,7 +347,12 @@ async function start(): Promise<void> {
         process.platform === "darwin"
           ? createClaudeSourceAdapter(claudeCatalog)
           : undefined,
+      codexAdapter: process.platform === "darwin" ? codex.adapter : undefined,
     },
+  );
+  // A reader lost while idle clears only the grant of that exact session.
+  codexCatalog.setSessionLostListener((readSession, reason) =>
+    bridge.invalidateCodexSession(readSession, reason),
   );
   sealCatalog = () => bridge.stopCatalog();
   coordinator.onUnavailable(() => bridge.stopCatalog());
@@ -313,23 +427,25 @@ if (!app.requestSingleInstanceLock()) {
     event.preventDefault();
     if (closingUtilities) return;
     closingUtilities = true;
-    void closeCatalogUtilities(coordinator, claudeCatalog).then(
-      ({ exitObserved }) => {
-        closingUtilities = false;
-        if (exitObserved) {
-          shutdownComplete = true;
-          app.quit();
-        } else {
-          console.warn(
-            "[workbench] SERVICE_UNAVAILABLE utility-exit-unconfirmed",
-          );
-          dialog.showErrorBox(
-            applicationName,
-            "尚未确认工作台自有进程均已退出。工作台保持停用，请再次退出应用以重试，完整退出后再重新打开。",
-          );
-        }
-      },
-    );
+    void closeOwnedCatalogProcesses(
+      coordinator,
+      claudeCatalog,
+      codexCatalog ?? { close: async () => ({ exitObserved: true }) },
+    ).then(({ exitObserved }) => {
+      closingUtilities = false;
+      if (exitObserved) {
+        shutdownComplete = true;
+        app.quit();
+      } else {
+        console.warn(
+          "[workbench] SERVICE_UNAVAILABLE utility-exit-unconfirmed",
+        );
+        dialog.showErrorBox(
+          applicationName,
+          "尚未确认工作台自有进程均已退出。工作台保持停用，请再次退出应用以重试，完整退出后再重新打开。",
+        );
+      }
+    });
   });
   void app
     .whenReady()
