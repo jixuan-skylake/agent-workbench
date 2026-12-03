@@ -10,23 +10,31 @@
  * - skills/.system and its direct entries (system skill folders and marker
  *   files), names and metadata only.
  *
- * P3 R1 (review I3) rules:
- * - Only ENOENT means "absent", and only for optional entries (config.toml,
- *   installation_id, skills, skills/.system). Every other failure is a
- *   recorded problem and makes the capture incomplete.
- * - Directories are never followed: the profile root, skills and .system are
- *   lstat-checked to be real directories (root also owned by the current uid
- *   and already canonical) before enumeration, and their identity (device,
- *   inode, mtime) must be the same after enumeration. A link or a change is
- *   a problem, and nothing behind it is listed. A swap between the check and
- *   the listing is narrowed by the second check, not made impossible.
+ * P3 R1/R2 (review I3) rules:
+ * - The directory listing decides what exists. An optional entry
+ *   (config.toml, installation_id, skills, skills/.system) that is not listed
+ *   is absent. Once listed, any later failure to read its metadata, including
+ *   ENOENT because it vanished, is a recorded problem (incomplete), never
+ *   "absent". Problems are codes only, never names, paths or error text.
+ * - The existing state database state_5.sqlite is required: not listed, not
+ *   readable or not a regular file makes the capture incomplete, so the G3
+ *   runner never launches without it.
+ * - Directories are never followed: the profile root is lstat-checked to be a
+ *   real directory before anything may resolve it, and a link is refused
+ *   without resolving its target; only then is the root's own spelling
+ *   compared with realpath (canonical) and its owner checked. skills and
+ *   .system are lstat-checked as real directories before listing, and every
+ *   listed directory must keep its identity (device, inode, mtime) across the
+ *   listing. A swap between the check and the listing is narrowed by the
+ *   second check, not made impossible.
  * - An entry that was listed but whose metadata cannot be read is kept with
  *   kind "unavailable", so a new *.sqlite name still counts as new.
  *
  * compareCodexProfileMetadata gives FAIL for a definitive failure (a new
- * *.sqlite name, or a changed or missing state database identity when both
- * sides observed it), UNKNOWN when either side is incomplete without such a
- * failure, and PASS otherwise. Other changes are reported separately, since
+ * *.sqlite name; a state database identity that changed when both sides
+ * observed it; or a state database that the before side observed and the
+ * complete after listing no longer contains), UNKNOWN when either side is
+ * incomplete without such a failure, and PASS otherwise. Other changes are reported separately, since
  * the official component may legitimately update them (disclosed in the
  * consent sheet).
  */
@@ -67,6 +75,8 @@ export interface EntryMetadata {
 }
 
 export interface CodexProfileMetadata {
+  /** True once the profile root itself was listed without a problem. */
+  rootListed: boolean;
   sqlite: EntryMetadata[];
   config: EntryMetadata | null;
   installationId: EntryMetadata | null;
@@ -183,6 +193,7 @@ export async function captureCodexProfileMetadata(
 ): Promise<CodexProfileCapture> {
   const problems: string[] = [];
   const metadata: CodexProfileMetadata = {
+    rootListed: false,
     sqlite: [],
     config: null,
     installationId: null,
@@ -200,15 +211,16 @@ export async function captureCodexProfileMetadata(
     problems.push("root-unreadable");
     return done();
   }
+  // Refuse a link or non-directory before anything could resolve it.
+  if (!root.stat.isDirectory() || root.stat.isSymbolicLink()) {
+    problems.push("root-not-directory");
+    return done();
+  }
   let canonical: string | undefined;
   try {
     canonical = await fs.realpath(codexHome);
   } catch {
     canonical = undefined;
-  }
-  if (!root.stat.isDirectory() || root.stat.isSymbolicLink()) {
-    problems.push("root-not-directory");
-    return done();
   }
   if (canonical !== codexHome) {
     problems.push("root-not-canonical");
@@ -223,6 +235,8 @@ export async function captureCodexProfileMetadata(
     problems.push(`root-${listing.problem}`);
     return done();
   }
+  metadata.rootListed = true;
+  const listed = new Set(listing.names);
   const sqlite = await entries(
     fs,
     codexHome,
@@ -230,21 +244,30 @@ export async function captureCodexProfileMetadata(
   );
   metadata.sqlite = sqlite.list;
   if (sqlite.missing > 0) problems.push("sqlite-entry-unavailable");
+  const state = sqlite.list.find((entry) => entry.name === stateDatabase);
+  if (!state) problems.push("state-database-missing");
+  else if (state.kind !== "file" && state.kind !== "unavailable")
+    problems.push("state-database-not-file");
 
+  // Optional entries: absent only when the listing does not contain them.
   for (const [name, field] of [
     ["config.toml", "config"],
     ["installation_id", "installationId"],
   ] as const) {
+    if (!listed.has(name)) continue;
     const found = await look(fs, join(codexHome, name));
     if (found.status === "present")
       metadata[field] = describe(name, found.stat);
-    else if (found.status === "error") problems.push(`${field}-unavailable`);
+    else problems.push(`${field}-unavailable`);
   }
 
+  if (!listed.has("skills")) return done();
   const skillsPath = join(codexHome, "skills");
   const skills = await look(fs, skillsPath);
-  if (skills.status === "error") problems.push("skills-unavailable");
-  if (skills.status !== "present") return done();
+  if (skills.status !== "present") {
+    problems.push("skills-unavailable");
+    return done();
+  }
   if (!skills.stat.isDirectory() || skills.stat.isSymbolicLink()) {
     problems.push("skills-not-directory");
     return done();
@@ -274,9 +297,9 @@ export async function captureCodexProfileMetadata(
     problems.push(`system-${systemListing.problem}`);
     return done();
   }
-  const listed = await entries(fs, systemPath, systemListing.names);
-  metadata.systemSkillEntries = listed.list;
-  if (listed.missing > 0) problems.push("system-entry-unavailable");
+  const systemEntries = await entries(fs, systemPath, systemListing.names);
+  metadata.systemSkillEntries = systemEntries.list;
+  if (systemEntries.missing > 0) problems.push("system-entry-unavailable");
   return done();
 }
 
@@ -336,12 +359,12 @@ export function compareCodexProfileMetadata(
     stateBefore?.kind === "file" && stateAfter?.kind === "file";
   const stateIdentityChanged =
     bothObserved && identity(stateBefore) !== identity(stateAfter);
-  // The state database must exist before; disappearing afterwards with a
-  // complete listing is definitive too.
+  // Observed before as a regular file, absent from a successful after
+  // listing: definitive, even though the after capture is incomplete.
   const stateGone =
-    before.complete &&
-    after.complete &&
-    (!stateDatabasePresent || stateAfter === undefined);
+    stateBefore?.kind === "file" &&
+    after.metadata.rootListed === true &&
+    stateAfter === undefined;
   const skills = diff(
     before.metadata.systemSkillEntries,
     after.metadata.systemSkillEntries,

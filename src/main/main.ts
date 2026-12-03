@@ -8,9 +8,11 @@
  * builds it disabled (realProfileApproved is false) and does not wire it into
  * the bridge, so Codex is shown as "disabled" and nothing is inspected or
  * started; it still joins the Quit barrier. Only the strict test gate in
- * codex-catalog-mode.ts can select the synthetic G2 construct (dedicated
- * private area, frozen helper bytes, owned spawn/exit journal) or the
- * prepared G3 candidate (sample bound by the runner's SHA-256); a renderer,
+ * codex-catalog-mode.ts can select the synthetic G2 construct or the
+ * prepared G3 candidate. Both first pass the same per-run test gate (private
+ * area and userData, the trusted runner's run record, a launch claimed once);
+ * the synthetic construct then runs the frozen helper bytes and journals its
+ * own children, the G3 candidate binds the runner's sample hash. A renderer,
  * IPC, fixture or sample file can never choose a profile, command or binary. Codex consent uses its own native sheet, a lost Codex reader clears
  * only its own grant, and Quit completes only after every owned process
  * (coordinator, Claude utility, Codex helper) has actually exited.
@@ -37,14 +39,11 @@ import {
   TEST_USER_DATA_FLAG,
   closeOwnedCatalogProcesses,
   codexConsentOptions,
-  loadFrozenSyntheticHelper,
-  readSyntheticCodexFixture,
+  createSyntheticCodexConstruct,
+  planCodexConstruct,
   restrictCodexAdapterToProject,
   selectCodexCatalogMode,
-  syntheticCodexClientOptions,
-  verifySyntheticArea,
 } from "./codex-catalog-mode.js";
-import { readCodexG3Spec } from "./codex-g3-sample.js";
 import { CoordinatorClient } from "./coordinator-client.js";
 import { DirectoryLeases } from "./directories.js";
 import { loadRendererResources } from "./resources.js";
@@ -226,19 +225,28 @@ function createWindow(bridge: WorkbenchBridge, entryURL: string): void {
   });
 }
 
+/** Main-only construct marker read by the test runner (never over IPC). */
+interface ConstructMarker {
+  kind: "off" | "synthetic" | "g3-candidate" | "production";
+  /** G3: the sample hash main bound (equals the runner's). */
+  specSha256?: string;
+  /** Enabled test constructs: this launch's id. */
+  launchId?: string;
+  /** Synthetic: live journal health (lines written, writes failed). */
+  journal?: () => { written: number; failed: number };
+}
+
 /**
  * Build the launch's single Codex client and, only for an enabled construct,
- * its adapter. Any failed gate input (fixture, spec or work root) leaves the
- * disabled client and no adapter: fail closed, never a weaker construct.
+ * its adapter. planCodexConstruct runs the shared per-run test gate first and
+ * returns "off" on any doubt (fixture, helper, sample, run record or work
+ * root), which leaves the disabled client and no adapter: fail closed, never
+ * a weaker construct.
  */
 async function createCodexCatalog(userData: string): Promise<{
   client: CodexCatalogClient;
   adapter?: CodexCatalogSourceAdapter;
-  /** Test-gated construct marker: kind and, for G3, the bound sample hash. */
-  construct: {
-    kind: "off" | "synthetic" | "g3-candidate" | "production";
-    specSha256?: string;
-  };
+  construct: ConstructMarker;
 }> {
   const clientVersion = app.getVersion();
   const workRoot = join(userData, "codex-catalog");
@@ -252,39 +260,35 @@ async function createCodexCatalog(userData: string): Promise<{
       () => true,
       (error: NodeJS.ErrnoException) => error.code === "EEXIST",
     );
-  if (codexMode.kind === "synthetic") {
-    // Dedicated private area first; the helper is read from this unpackaged
-    // checkout and must match its pinned hash. Its verified bytes run.
-    if (!(await verifySyntheticArea(codexMode))) return disabled();
-    const fixture = await readSyntheticCodexFixture(codexMode);
-    const helperSource = await loadFrozenSyntheticHelper(
-      join(__dirname, "../../tests/fixtures/fake-codex-catalog-helper.mjs"),
-    );
-    if (!fixture || !helperSource || !(await prepareWorkRoot()))
-      return disabled();
-    const client = new CodexCatalogClient(
-      syntheticCodexClientOptions(fixture, {
-        clientVersion,
-        workRoot,
-        helperSource,
-        journalPath: join(codexMode.area, "codex-owned-children.jsonl"),
-      }),
-    );
+  const plan = await planCodexConstruct(codexMode, {
+    actualUserData: userData,
+    // Only the unpackaged checkout has this file; its bytes are pinned.
+    helperPath: join(
+      __dirname,
+      "../../tests/fixtures/fake-codex-catalog-helper.mjs",
+    ),
+  });
+  if (plan.kind === "synthetic") {
+    if (!(await prepareWorkRoot())) return disabled();
+    const synthetic = createSyntheticCodexConstruct(plan, {
+      clientVersion,
+      workRoot,
+    });
+    const client = new CodexCatalogClient(synthetic.options);
     return {
       client,
       adapter: createCodexSourceAdapter(client),
-      construct: { kind: "synthetic" },
+      construct: {
+        kind: "synthetic",
+        launchId: plan.launchId,
+        journal: synthetic.journal,
+      },
     };
   }
-  if (codexMode.kind === "g3-candidate") {
+  if (plan.kind === "g3-candidate") {
     // Real pinned component, default profile and unchanged identity gate,
-    // restricted to the sample's single project; consent stays native. The
-    // sample must be the exact bytes the runner validated (same SHA-256).
-    const bound = await readCodexG3Spec(
-      codexMode.specPath,
-      codexMode.specSha256,
-    );
-    if (!bound || !(await prepareWorkRoot())) return disabled();
+    // restricted to the sample's single project; consent stays native.
+    if (!(await prepareWorkRoot())) return disabled();
     const client = new CodexCatalogClient({
       enabled: true,
       clientVersion,
@@ -294,9 +298,13 @@ async function createCodexCatalog(userData: string): Promise<{
       client,
       adapter: restrictCodexAdapterToProject(
         createCodexSourceAdapter(client),
-        bound.spec.projectPath,
+        plan.bound.spec.projectPath,
       ),
-      construct: { kind: "g3-candidate", specSha256: bound.sha256 },
+      construct: {
+        kind: "g3-candidate",
+        specSha256: plan.bound.sha256,
+        launchId: plan.launchId,
+      },
     };
   }
   if (!realProfileApproved || !(await prepareWorkRoot())) return disabled();

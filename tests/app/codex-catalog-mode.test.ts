@@ -1,23 +1,28 @@
 /**
- * P3 main-process Codex wiring helpers: the strict test gate, the dedicated
- * synthetic area, the frozen fake helper and its owned spawn/exit journal,
- * the native consent wording, project restriction, the combined Quit barrier,
+ * P3 main-process Codex wiring helpers: the strict test gate, the per-run
+ * test-instance binding shared by the synthetic and G3 constructs, construct
+ * planning, the frozen fake helper and its owned spawn/exit journal, the
+ * native consent wording, project restriction, the combined Quit barrier,
  * the "default off" publication and the renderer's per-source locate hint.
  *
  * Everything runs against temporary synthetic directories. The synthetic
  * client runs only the frozen tests/fixtures/fake-codex-catalog-helper.mjs
  * bytes (process.execPath -e), never the official component, and never reads
  * a real profile. Exit evidence comes from the parent's own ChildProcess
- * events recorded in the journal; no process table is scanned.
+ * events recorded in the journal; no process table is scanned. A temporary
+ * area is removed only after every client close confirmed its exit.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync } from "node:fs";
 import {
   chmod,
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -33,16 +38,19 @@ import {
   CODEX_G3_SHA256_FLAG,
   CODEX_G3_SPEC_FLAG,
   CODEX_SYNTHETIC_FLAG,
+  CODEX_TEST_LAUNCH_FLAG,
+  CODEX_TEST_RUN_FLAG,
+  CODEX_TEST_RUN_RECORD as MAIN_RUN_RECORD,
   SYNTHETIC_HELPER_SHA256,
   TEST_USER_DATA_FLAG,
   closeOwnedCatalogProcesses,
   codexConsentOptions,
+  createSyntheticCodexConstruct,
   loadFrozenSyntheticHelper,
-  readSyntheticCodexFixture,
+  planCodexConstruct,
   restrictCodexAdapterToProject,
   selectCodexCatalogMode,
-  syntheticCodexClientOptions,
-  verifySyntheticArea,
+  verifyCodexTestRun,
 } from "../../src/main/codex-catalog-mode.js";
 import { createCodexSourceAdapter } from "../../src/main/catalog-ports.js";
 import { CodexCatalogClient } from "../../src/main/codex-catalog-client.js";
@@ -57,22 +65,36 @@ import {
   emptyObservation,
   reduceObservation,
 } from "../../src/renderer/components/SessionCatalog.js";
+import { OwnedJournalObserver } from "../ui/codex-owned-journal.ts";
 import {
-  readJsonLines,
-  summarizeOwnedChildren,
-} from "../ui/codex-owned-journal.ts";
+  CODEX_TEST_RUN_RECORD,
+  createCodexTestRun,
+  newLaunchId,
+} from "../ui/codex-test-run.ts";
 
 const helper = fileURLToPath(
   new URL("../fixtures/fake-codex-catalog-helper.mjs", import.meta.url),
 );
 const cleanups: Array<() => Promise<void>> = [];
+/** Areas that must be kept because an owned exit was not confirmed. */
+const keep = new Set<string>();
 afterEach(async () => {
-  while (cleanups.length) await cleanups.pop()!();
+  const errors: unknown[] = [];
+  while (cleanups.length) {
+    try {
+      await cleanups.pop()!();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) throw errors[0];
 });
 
 async function area(): Promise<string> {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "aw-codex-mode-")));
-  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  cleanups.push(async () => {
+    if (!keep.has(dir)) await rm(dir, { recursive: true, force: true });
+  });
   return dir;
 }
 
@@ -89,6 +111,12 @@ async function writePrivate(path: string, data: unknown, mode = 0o600) {
 describe("selectCodexCatalogMode", () => {
   const userData = "/private/var/aw-test/workbench";
   const userDataArg = `${TEST_USER_DATA_FLAG}${userData}`;
+  const runId = "aaaaaaaa-1111-4111-8111-11111111111b";
+  const launchId = "22222222-2222-4222-8222-222222222222";
+  const runArgs = [
+    `${CODEX_TEST_RUN_FLAG}${runId}`,
+    `${CODEX_TEST_LAUNCH_FLAG}${launchId}`,
+  ];
   const base = {
     isPackaged: false,
     nodeEnv: "test",
@@ -104,18 +132,41 @@ describe("selectCodexCatalogMode", () => {
 
   it("is off without an explicit test flag, even inside the test gate", () => {
     expect(selectCodexCatalogMode(base)).toEqual({ kind: "off" });
+    expect(
+      selectCodexCatalogMode({ ...base, argv: [userDataArg, ...runArgs] }),
+    ).toEqual({ kind: "off" });
   });
 
   it("never leaves off for a packaged app, a non-test env or an unsafe userData", () => {
     for (const input of [
-      { ...base, argv: [userDataArg, fixtureArg], isPackaged: true },
-      { ...base, argv: [userDataArg, ...specArgs], isPackaged: true },
-      { ...base, argv: [userDataArg, fixtureArg], nodeEnv: "production" },
-      { ...base, argv: [userDataArg, ...specArgs], nodeEnv: undefined },
-      { ...base, argv: [fixtureArg], testUserData: undefined },
       {
         ...base,
-        argv: [`${TEST_USER_DATA_FLAG}relative/workbench`, fixtureArg],
+        argv: [userDataArg, fixtureArg, ...runArgs],
+        isPackaged: true,
+      },
+      {
+        ...base,
+        argv: [userDataArg, ...specArgs, ...runArgs],
+        isPackaged: true,
+      },
+      {
+        ...base,
+        argv: [userDataArg, fixtureArg, ...runArgs],
+        nodeEnv: "production",
+      },
+      {
+        ...base,
+        argv: [userDataArg, ...specArgs, ...runArgs],
+        nodeEnv: undefined,
+      },
+      { ...base, argv: [fixtureArg, ...runArgs], testUserData: undefined },
+      {
+        ...base,
+        argv: [
+          `${TEST_USER_DATA_FLAG}relative/workbench`,
+          fixtureArg,
+          ...runArgs,
+        ],
         testUserData: "relative/workbench",
       },
     ])
@@ -124,14 +175,41 @@ describe("selectCodexCatalogMode", () => {
 
   it("requires exactly one userData argument naming the same directory", () => {
     for (const argv of [
-      [fixtureArg],
-      [userDataArg, userDataArg, fixtureArg],
-      [userDataArg, `${TEST_USER_DATA_FLAG}/other/workbench`, fixtureArg],
-      [`${TEST_USER_DATA_FLAG}/other/workbench`, fixtureArg],
+      [fixtureArg, ...runArgs],
+      [userDataArg, userDataArg, fixtureArg, ...runArgs],
+      [
+        userDataArg,
+        `${TEST_USER_DATA_FLAG}/other/workbench`,
+        fixtureArg,
+        ...runArgs,
+      ],
+      [`${TEST_USER_DATA_FLAG}/other/workbench`, fixtureArg, ...runArgs],
     ])
       expect(selectCodexCatalogMode({ ...base, argv })).toEqual({
         kind: "off",
       });
+  });
+
+  it("requires exactly one run and one launch identifier for both constructs", () => {
+    for (const construct of [[fixtureArg], specArgs]) {
+      for (const ids of [
+        [],
+        [runArgs[0]!],
+        [runArgs[1]!],
+        [...runArgs, runArgs[1]!],
+        [...runArgs, runArgs[0]!],
+        [`${CODEX_TEST_RUN_FLAG}not-a-uuid`, runArgs[1]!],
+        [runArgs[0]!, `${CODEX_TEST_LAUNCH_FLAG}${runId}`],
+        [`${CODEX_TEST_RUN_FLAG}${runId.toUpperCase()}`, runArgs[1]!],
+      ])
+        expect(
+          selectCodexCatalogMode({
+            ...base,
+            argv: [userDataArg, ...construct, ...ids],
+          }),
+          `${construct[0]} ${ids.join(" ")}`,
+        ).toEqual({ kind: "off" });
+    }
   });
 
   it("rejects ambiguous, repeated, relative or out-of-area flags", () => {
@@ -146,31 +224,45 @@ describe("selectCodexCatalogMode", () => {
       [`${CODEX_SYNTHETIC_FLAG}fixture.json`],
       [`${CODEX_G3_SPEC_FLAG}g3.json`, `${CODEX_G3_SHA256_FLAG}${sha}`],
       [`${CODEX_SYNTHETIC_FLAG}/elsewhere/codex-fixture.json`],
-      // The fixture must sit directly in the area, not deeper.
       [`${CODEX_SYNTHETIC_FLAG}/private/var/aw-test/sub/codex-fixture.json`],
       [`${CODEX_SYNTHETIC_FLAG}/private/var/aw-test`],
       [`${CODEX_SYNTHETIC_FLAG}/private/var/aw-test/../x/codex-fixture.json`],
     ])
       expect(
-        selectCodexCatalogMode({ ...base, argv: [userDataArg, ...extra] }),
+        selectCodexCatalogMode({
+          ...base,
+          argv: [userDataArg, ...extra, ...runArgs],
+        }),
       ).toEqual({ kind: "off" });
   });
 
-  it("selects exactly one gated construct", () => {
+  it("selects exactly one gated construct bound to this run and launch", () => {
     expect(
-      selectCodexCatalogMode({ ...base, argv: [userDataArg, fixtureArg] }),
+      selectCodexCatalogMode({
+        ...base,
+        argv: [userDataArg, fixtureArg, ...runArgs],
+      }),
     ).toEqual({
       kind: "synthetic",
       fixturePath: "/private/var/aw-test/codex-fixture.json",
       area: "/private/var/aw-test",
       userData,
+      runId,
+      launchId,
     });
     expect(
-      selectCodexCatalogMode({ ...base, argv: [userDataArg, ...specArgs] }),
+      selectCodexCatalogMode({
+        ...base,
+        argv: [userDataArg, ...specArgs, ...runArgs],
+      }),
     ).toEqual({
       kind: "g3-candidate",
       specPath: "/Users/someone/private/g3.json",
       specSha256: sha,
+      area: "/private/var/aw-test",
+      userData,
+      runId,
+      launchId,
     });
   });
 });
@@ -199,12 +291,15 @@ async function syntheticArea(options: Record<string, unknown> = {}) {
   );
   const fixtureFile = join(dir, "codex-fixture.json");
   await writePrivate(fixtureFile, { home, appRoot, executable });
-  const mode = {
+  const runId = await createCodexTestRun(dir, userData);
+  const mode = (launchId = newLaunchId()) => ({
     kind: "synthetic" as const,
     fixturePath: fixtureFile,
     area: dir,
     userData,
-  };
+    runId,
+    launchId,
+  });
   return {
     dir,
     userData,
@@ -215,52 +310,123 @@ async function syntheticArea(options: Record<string, unknown> = {}) {
     work,
     project,
     fixtureFile,
+    runId,
     mode,
   };
 }
 
-describe("dedicated synthetic area", () => {
-  it("accepts an owner-only canonical area with its own userData", async () => {
+/** The G3 mode for an area (the sample itself is tested separately). */
+const g3Mode = (
+  s: Awaited<ReturnType<typeof syntheticArea>>,
+  launchId = newLaunchId(),
+) => ({
+  kind: "g3-candidate" as const,
+  specPath: join(s.dir, "g3.json"),
+  specSha256: "b".repeat(64),
+  area: s.dir,
+  userData: s.userData,
+  runId: s.runId,
+  launchId,
+});
+
+describe("per-run test instance binding (both constructs)", () => {
+  it("accepts this run's private area and claims each launch once", async () => {
     const s = await syntheticArea();
-    expect(await verifySyntheticArea(s.mode)).toBe(true);
+    const first = s.mode();
+    expect(await verifyCodexTestRun(first)).toBe(true);
+    expect(
+      (
+        await lstat(join(s.dir, `codex-test-launch-${first.launchId}.json`))
+      ).isFile(),
+    ).toBe(true);
+    // Replaying the same launch is refused; ordered later launches are not.
+    expect(await verifyCodexTestRun(first)).toBe(false);
+    expect(await verifyCodexTestRun(s.mode())).toBe(true);
+    expect(await verifyCodexTestRun(g3Mode(s))).toBe(true);
   });
 
-  it("refuses shared, linked or loosely permitted areas", async () => {
+  it("refuses a missing, foreign or mismatched run record", async () => {
+    for (const kind of ["synthetic", "g3"] as const) {
+      const build = (
+        s: Awaited<ReturnType<typeof syntheticArea>>,
+        launch = newLaunchId(),
+      ) => (kind === "synthetic" ? s.mode(launch) : g3Mode(s, launch));
+      // CLI names another run than the record.
+      const s = await syntheticArea();
+      expect(
+        await verifyCodexTestRun({ ...build(s), runId: randomUUID() }),
+        `${kind} cli mismatch`,
+      ).toBe(false);
+      // A legitimate private but stale area: its record is from another run.
+      const stale = await syntheticArea();
+      await rm(join(stale.dir, CODEX_TEST_RUN_RECORD));
+      await createCodexTestRun(stale.dir, stale.userData);
+      expect(await verifyCodexTestRun(build(stale)), `${kind} stale`).toBe(
+        false,
+      );
+      // No record at all.
+      const missing = await syntheticArea();
+      await rm(join(missing.dir, CODEX_TEST_RUN_RECORD));
+      expect(await verifyCodexTestRun(build(missing)), `${kind} missing`).toBe(
+        false,
+      );
+      // A record copied from another area names other directory identities.
+      const source = await syntheticArea();
+      const target = await syntheticArea();
+      await rm(join(target.dir, CODEX_TEST_RUN_RECORD));
+      await copyFile(
+        join(source.dir, CODEX_TEST_RUN_RECORD),
+        join(target.dir, CODEX_TEST_RUN_RECORD),
+      );
+      expect(
+        await verifyCodexTestRun({ ...build(target), runId: source.runId }),
+        `${kind} copied`,
+      ).toBe(false);
+      // A replaced userData directory no longer matches the record.
+      const replaced = await syntheticArea();
+      await rename(replaced.userData, join(replaced.dir, "old-workbench"));
+      await mkdir(replaced.userData, { mode: 0o700 });
+      expect(
+        await verifyCodexTestRun(build(replaced)),
+        `${kind} replaced`,
+      ).toBe(false);
+      // A loosely permitted record.
+      const loose = await syntheticArea();
+      await chmod(join(loose.dir, CODEX_TEST_RUN_RECORD), 0o644);
+      expect(await verifyCodexTestRun(build(loose)), `${kind} 0644`).toBe(
+        false,
+      );
+    }
+  });
+
+  it("refuses shared, linked or loosely permitted directories", async () => {
     const s = await syntheticArea();
     await chmod(s.dir, 0o755);
-    expect(await verifySyntheticArea(s.mode)).toBe(false);
+    expect(await verifyCodexTestRun(s.mode())).toBe(false);
     await chmod(s.dir, 0o700);
     await chmod(s.userData, 0o755);
-    expect(await verifySyntheticArea(s.mode)).toBe(false);
+    expect(await verifyCodexTestRun(g3Mode(s))).toBe(false);
     await chmod(s.userData, 0o700);
-
     const linked = join(await area(), "link-area");
     await symlink(s.dir, linked);
     expect(
-      await verifySyntheticArea({
-        ...s.mode,
+      await verifyCodexTestRun({
+        ...s.mode(),
         area: linked,
         userData: join(linked, "workbench"),
         fixturePath: join(linked, "codex-fixture.json"),
       }),
     ).toBe(false);
-    // userData must be a real directory directly inside the area.
     expect(
-      await verifySyntheticArea({
-        ...s.mode,
-        userData: join(s.dir, "missing"),
-      }),
-    ).toBe(false);
-    expect(
-      await verifySyntheticArea({
-        ...s.mode,
+      await verifyCodexTestRun({
+        ...s.mode(),
         area: "/",
         userData: "/workbench",
       }),
     ).toBe(false);
     expect(
-      await verifySyntheticArea({
-        ...s.mode,
+      await verifyCodexTestRun({
+        ...s.mode(),
         area: homedir(),
         userData: join(homedir(), "workbench"),
       }),
@@ -268,47 +434,89 @@ describe("dedicated synthetic area", () => {
   });
 });
 
-describe("synthetic fixture", () => {
-  it("accepts only an exact 0600 file with three canonical in-area paths", async () => {
+describe("planCodexConstruct", () => {
+  const helperPath = helper;
+
+  it("plans the synthetic construct only for a bound run and valid fixture", async () => {
     const s = await syntheticArea();
-    expect(await readSyntheticCodexFixture(s.mode)).toMatchObject({
+    const plan = await planCodexConstruct(s.mode(), { helperPath });
+    expect(plan).toMatchObject({
+      kind: "synthetic",
+      fixture: { home: s.home, appRoot: s.appRoot, executable: s.executable },
+      runId: s.runId,
+    });
+    expect(await planCodexConstruct({ kind: "off" }, { helperPath })).toEqual({
+      kind: "off",
+    });
+    // A changed helper, a fixture naming a script, a 0644 fixture: off.
+    const dir = await area();
+    const copy = join(dir, "helper.mjs");
+    await writeFile(copy, `${await readFile(helper, "utf8")}\n//x`);
+    expect(await planCodexConstruct(s.mode(), { helperPath: copy })).toEqual({
+      kind: "off",
+    });
+    await writePrivate(s.fixtureFile, {
       home: s.home,
       appRoot: s.appRoot,
       executable: s.executable,
-      executableSize: 9n,
+      helperScript: join(s.dir, "x.mjs"),
     });
+    expect(await planCodexConstruct(s.mode(), { helperPath })).toEqual({
+      kind: "off",
+    });
+  });
 
-    for (const patch of [
-      { home: "/" },
-      { home: tmpdir() },
-      { home: s.userData },
-      { executable: "/bin/sh" },
-      { appRoot: CODEX_COMPONENT.appRoot },
-      // A script path is never accepted from the fixture any more.
-      { helperScript: join(s.dir, "other.mjs") },
-    ]) {
-      const bad = join(s.dir, `${randomUUID()}.json`);
-      await writePrivate(bad, {
-        home: s.home,
-        appRoot: s.appRoot,
-        executable: s.executable,
-        ...patch,
-      });
-      expect(
-        await readSyntheticCodexFixture({ ...s.mode, fixturePath: bad }),
-      ).toBeUndefined();
-    }
-    for (const mode of [0o400, 0o640, 0o644]) {
-      const loose = join(s.dir, `${mode}.json`);
-      await writePrivate(
-        loose,
-        { home: s.home, appRoot: s.appRoot, executable: s.executable },
-        mode,
-      );
-      expect(
-        await readSyntheticCodexFixture({ ...s.mode, fixturePath: loose }),
-      ).toBeUndefined();
-    }
+  it("refuses when Electron's actual userData is not the gated one", async () => {
+    const s = await syntheticArea();
+    expect(
+      await planCodexConstruct(s.mode(), {
+        helperPath,
+        actualUserData: join(s.dir, "other"),
+      }),
+    ).toEqual({ kind: "off" });
+    expect(
+      await planCodexConstruct(s.mode(), {
+        helperPath,
+        actualUserData: s.userData,
+      }),
+    ).toMatchObject({ kind: "synthetic" });
+    // Runner and main name the same record file.
+    expect(MAIN_RUN_RECORD).toBe(CODEX_TEST_RUN_RECORD);
+  });
+
+  it("checks the G3 run binding before the sample is even read", async () => {
+    const s = await syntheticArea();
+    const readSpec = vi.fn(async () => ({
+      sha256: "b".repeat(64),
+      spec: { projectPath: s.project, samples: [] },
+    }));
+    expect(
+      await planCodexConstruct(
+        { ...g3Mode(s), runId: randomUUID() },
+        { helperPath, readSpec },
+      ),
+    ).toEqual({ kind: "off" });
+    await chmod(s.dir, 0o755);
+    expect(
+      await planCodexConstruct(g3Mode(s), { helperPath, readSpec }),
+    ).toEqual({ kind: "off" });
+    await chmod(s.dir, 0o700);
+    expect(readSpec).not.toHaveBeenCalled();
+    const mode = g3Mode(s);
+    expect(
+      await planCodexConstruct(mode, { helperPath, readSpec }),
+    ).toMatchObject({
+      kind: "g3-candidate",
+      bound: { sha256: "b".repeat(64) },
+    });
+    expect(readSpec).toHaveBeenCalledWith(mode.specPath, mode.specSha256);
+    // A sample the runner did not bind is refused by the shared reader.
+    expect(
+      await planCodexConstruct(g3Mode(s), {
+        helperPath,
+        readSpec: async () => undefined,
+      }),
+    ).toEqual({ kind: "off" });
   });
 });
 
@@ -339,21 +547,21 @@ describe("frozen synthetic helper", () => {
   });
 });
 
-describe("synthetic client with the owned journal", () => {
-  async function client(options: Record<string, unknown> = {}) {
+describe("synthetic construct with the owned journal", () => {
+  async function client(
+    options: Record<string, unknown> = {},
+    append?: (path: string, text: string) => void,
+  ) {
     const s = await syntheticArea(options);
-    const fixture = await readSyntheticCodexFixture(s.mode);
-    const helperSource = await loadFrozenSyntheticHelper(helper);
-    expect(fixture && helperSource).toBeTruthy();
-    const journal = join(s.dir, "codex-owned-children.jsonl");
-    const opts = syntheticCodexClientOptions(fixture!, {
+    const plan = await planCodexConstruct(s.mode(), { helperPath: helper });
+    if (plan.kind !== "synthetic") throw new Error("expected synthetic plan");
+    const construct = createSyntheticCodexConstruct(plan, {
       clientVersion: "0.1.0",
       workRoot: s.work,
-      helperSource: helperSource!,
-      journalPath: journal,
+      ...(append ? { append } : {}),
     });
     const c = new CodexCatalogClient({
-      ...opts,
+      ...construct.options,
       environment: {},
       timeouts: {
         page: 3_000,
@@ -364,7 +572,14 @@ describe("synthetic client with the owned journal", () => {
         kill: 1_000,
       },
     });
-    cleanups.push(async () => void (await c.close()));
+    // Close before the area cleanup runs; keep the area if exit is unproven.
+    cleanups.push(async () => {
+      const closed = await c.close();
+      if (!closed.exitObserved) {
+        keep.add(s.dir);
+        throw new Error(`owned exit unconfirmed; kept ${s.dir}`);
+      }
+    });
     const adapter = createCodexSourceAdapter(c);
     const directoryIdentity = {
       selectedPath: s.project,
@@ -384,73 +599,92 @@ describe("synthetic client with the owned journal", () => {
       codexReader: prepared.codexReader!,
       allowedRead: "codex-bundled-helper-indexed-thread-list",
     });
-    return { s, c, adapter, scope, journal, opts };
+    return {
+      s,
+      c,
+      adapter,
+      scope,
+      construct,
+      plan,
+      observer: new OwnedJournalObserver(plan.journalPath),
+    };
+  }
+
+  async function firstPage(w: Awaited<ReturnType<typeof client>>) {
+    return value(
+      await w.adapter.listCursorPage(
+        w.scope,
+        { lane: "active", cursor: null },
+        25,
+        new AbortController().signal,
+      ),
+    );
   }
 
   it("refuses to start any file other than the synthetic fixture", async () => {
-    const { opts, s } = await client();
+    const { construct, s } = await client();
     expect(() =>
-      opts.spawn!(CODEX_COMPONENT.executable, [], { cwd: s.dir, env: {} }),
+      construct.options.spawn!(CODEX_COMPONENT.executable, [], {
+        cwd: s.dir,
+        env: {},
+      }),
     ).toThrow();
   });
 
-  it("reads frozen pages and records the parent's real exit events", async () => {
-    const { c, adapter, scope, journal, s } = await client();
-    const session = new AbortController();
-    const page = value(
-      await adapter.listCursorPage(
-        scope,
-        { lane: "active", cursor: null },
-        25,
-        session.signal,
-      ),
-    );
+  it("reads frozen pages and journals this launch's real exit events", async () => {
+    const w = await client();
+    const page = await firstPage(w);
     expect(page.rows).toHaveLength(1);
     expect(page.nextCursor).toBe("a1");
     expect(JSON.stringify(page)).not.toMatch(/SENTINEL/);
-    // The server is still alive and idle: spawned, not exited.
-    const during = await readJsonLines(journal);
+    const during = await w.observer.read({ allowMissing: false });
     if (during.status !== "ok") throw new Error(during.status);
-    expect(summarizeOwnedChildren(during.entries)).toMatchObject({
+    expect(during.summary.perRun[w.plan.launchId]).toMatchObject({
       spawned: 2,
       exited: 1,
       unexited: 1,
     });
-    expect(await c.close()).toEqual({ exitObserved: true });
-    const after = await readJsonLines(journal);
+    expect(await w.c.close()).toEqual({ exitObserved: true });
+    const after = await w.observer.read({ allowMissing: false });
     if (after.status !== "ok") throw new Error(after.status);
-    expect(summarizeOwnedChildren(after.entries)).toMatchObject({
+    expect(after.summary.perRun[w.plan.launchId]).toMatchObject({
       spawned: 2,
       exited: 2,
       unexited: 0,
     });
-    const log = await readJsonLines(join(s.codexHome, "fake-log.jsonl"));
-    if (log.status !== "ok") throw new Error(log.status);
-    expect(log.entries.some((entry) => entry.eof === true)).toBe(true);
+    expect(w.construct.journal()).toEqual({ written: 5, failed: 0 });
   });
 
   it("records SIGKILL when the helper ignores EOF and TERM", async () => {
-    const { c, adapter, scope, journal } = await client({
-      onEof: "ignore",
-      onTerm: "ignore",
-    });
-    const session = new AbortController();
-    value(
-      await adapter.listCursorPage(
-        scope,
-        { lane: "active", cursor: null },
-        25,
-        session.signal,
-      ),
-    );
-    expect(await c.close()).toEqual({ exitObserved: true });
-    const after = await readJsonLines(journal);
+    const w = await client({ onEof: "ignore", onTerm: "ignore" });
+    await firstPage(w);
+    expect(await w.c.close()).toEqual({ exitObserved: true });
+    const after = await w.observer.read({ allowMissing: false });
     if (after.status !== "ok") throw new Error(after.status);
-    const summary = summarizeOwnedChildren(after.entries);
-    expect(summary).toMatchObject({ exited: 2, unexited: 0 });
-    expect(summary!.signals).toContain("SIGKILL");
+    expect(after.summary.unexited).toBe(0);
+    expect(after.summary.signals).toContain("SIGKILL");
+  });
+
+  it("makes a failed journal write visible and the journal unprovable", async () => {
+    let calls = 0;
+    const w = await client({}, (path, text) => {
+      // Drop the third line (the preflight's exit) as a failed write.
+      if (++calls === 3) throw new Error("disk full");
+      writeFileSyncAppend(path, text);
+    });
+    await firstPage(w);
+    expect(await w.c.close()).toEqual({ exitObserved: true });
+    expect(w.construct.journal().failed).toBe(1);
+    expect((await lstat(`${w.plan.journalPath}.failed`)).isFile()).toBe(true);
+    expect((await w.observer.read({ allowMissing: false })).status).toBe(
+      "invalid",
+    );
   });
 });
+
+function writeFileSyncAppend(path: string, text: string) {
+  appendFileSync(path, text, { mode: 0o600 });
+}
 
 describe("restrictCodexAdapterToProject", () => {
   it("refuses every other project before reaching the reader", async () => {

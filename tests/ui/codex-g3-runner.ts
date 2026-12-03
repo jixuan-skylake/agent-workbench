@@ -10,9 +10,12 @@
  *      and write it. Incomplete: NOT RUN, no launch;
  *   3. launch; confirm main built the G3 candidate bound to the same sample
  *      hash (else NOT RUN, nothing observed); observe; revoke;
- *   4. always attempt the product Quit; if its exit was not observed the
- *      runner's cleanup runs and the after snapshot is labelled as taken
- *      without an observed app exit;
+ *   4. always attempt the product Quit and keep its complete outcome (request
+ *      delivered, receipt, exit code and signal). If the process was not seen
+ *      to exit, the runner's test cleanup runs and its own outcome is kept
+ *      too; the after snapshot says whether it followed an observed product
+ *      Quit. A launch that started but never became ready is reclaimed by
+ *      the launcher (PartialLaunchError) and recorded the same way;
  *   5. capture and write the after baseline, re-read the sample and require
  *      the same hash, write the report.
  * Each failure is recorded in the trace and lowers the verdict; nothing is
@@ -27,6 +30,11 @@ import type {
   BoundCodexG3Spec,
   CodexG3Sample,
 } from "../../src/main/codex-g3-sample.ts";
+import {
+  PartialLaunchError,
+  type CleanupOutcome,
+  type QuitOutcome,
+} from "./codex-app-lifecycle.ts";
 import {
   compareCodexProfileMetadata,
   type CodexProfileCapture,
@@ -75,10 +83,10 @@ export interface G3Session {
     rows: number;
     mainMisses: number;
   }>;
-  /** Product Quit; exitObserved only from the runner's own child exit. */
-  quit(): Promise<{ exitObserved: boolean }>;
-  /** Test cleanup when the product Quit was not observed to finish. */
-  cleanup(): Promise<void>;
+  /** Product Quit with its complete outcome (see codex-app-lifecycle). */
+  quit(): Promise<QuitOutcome>;
+  /** Test cleanup when the process was not seen to exit. */
+  cleanup(): Promise<CleanupOutcome | void>;
 }
 
 export interface G3Steps {
@@ -95,7 +103,12 @@ export interface G3Report {
   reason?: string;
   samples: SampleDecision[];
   revokeCleared: boolean | null;
-  appExitObserved: boolean | null;
+  /** Complete product Quit outcome, or null if nothing was launched. */
+  appQuit: QuitOutcome | null;
+  /** Test cleanup outcome when it ran. */
+  cleanup: CleanupOutcome | null;
+  /** Cleanup outcome of a launch that started but never became ready. */
+  partialLaunch: CleanupOutcome | null;
   sampleUnchanged: boolean | null;
   baseline: CodexProfileComparison | null;
   trace: string[];
@@ -109,7 +122,9 @@ export async function runCodexG3(
     verdict: "NOT RUN",
     samples: [],
     revokeCleared: null,
-    appExitObserved: null,
+    appQuit: null,
+    cleanup: null,
+    partialLaunch: null,
     sampleUnchanged: null,
     baseline: null,
     trace: [],
@@ -126,8 +141,11 @@ export async function runCodexG3(
   try {
     session = await steps.launch(bound);
     report.trace.push("launched");
-  } catch {
-    report.trace.push("launch-error");
+  } catch (error) {
+    if (error instanceof PartialLaunchError) {
+      report.trace.push("partial-launch");
+      report.partialLaunch = error.cleanup;
+    } else report.trace.push("launch-error");
   }
   if (session) {
     try {
@@ -160,15 +178,14 @@ export async function runCodexG3(
       }
     }
     try {
-      report.appExitObserved = (await session.quit()).exitObserved;
+      report.appQuit = await session.quit();
     } catch {
-      report.appExitObserved = false;
       report.trace.push("quit-error");
     }
-    if (!report.appExitObserved) {
+    if (!report.appQuit?.exited) {
       report.trace.push("cleanup-after-unconfirmed-exit");
       try {
-        await session.cleanup();
+        report.cleanup = (await session.cleanup()) ?? null;
       } catch {
         report.trace.push("cleanup-error");
       }
@@ -178,7 +195,11 @@ export async function runCodexG3(
   const after = await steps.capture();
   await evidence.write("after", {
     ...after,
-    takenAfterObservedAppExit: report.appExitObserved === true,
+    takenAfterObservedProductQuit: report.appQuit?.productQuit === true,
+    takenAfterObservedExit:
+      report.appQuit?.exited === true ||
+      report.cleanup?.exitObserved === true ||
+      report.partialLaunch?.exitObserved === true,
   });
   report.baseline = compareCodexProfileMetadata(before, after);
   report.sampleUnchanged =
@@ -195,13 +216,16 @@ export async function runCodexG3(
     ) ||
     report.revokeCleared === false ||
     report.sampleUnchanged === false ||
-    report.baseline.verdict === "FAIL";
+    report.baseline.verdict === "FAIL" ||
+    // The app exited, but abnormally or without the product Quit receipt.
+    report.appQuit?.reason === "abnormal-exit" ||
+    report.appQuit?.reason === "bad-receipt";
   const complete =
     !mismatch &&
     report.trace.includes("revoked") &&
     report.samples.length === bound.spec.samples.length &&
     report.samples.every((decision) => decision === "confirmed") &&
-    report.appExitObserved === true &&
+    report.appQuit?.productQuit === true &&
     report.baseline.verdict === "PASS";
   report.verdict = mismatch
     ? "NOT RUN"

@@ -1,35 +1,44 @@
 /**
  * Mac Codex catalog acceptance against the built app's public controls.
  *
- * Default (synthetic G2, author self-check). Hidden windows, one at a time,
- * all sharing one private test area (owner-only, from mkdtemp) with its own
- * Electron userData, synthetic home/profile and a 0600 fixture naming only
- * {home, appRoot, executable}. Main runs the repository's frozen helper
- * (tests/fixtures/fake-codex-catalog-helper.mjs, pinned by SHA-256) and
- * journals the parent's own spawn/exit events into the area. Launches:
+ * Default (synthetic G2, author self-check). Hidden windows, one at a time.
+ * The runner creates one private test area (mkdtemp, 0700) with its own
+ * Electron userData, synthetic home/profile, a 0600 fixture naming only the
+ * synthetic home and simulated executable, and the per-run record (a fresh
+ * runId plus the area/userData identities). Every enabled launch passes that
+ * runId and a fresh launchId; main checks both against the record and claims
+ * the launch once. Main runs the repository's frozen helper (pinned by
+ * SHA-256) and journals its own children per launch. Launches:
  *   1. no Codex flag: production construct, Codex "disabled";
- *   2. a 0644 fixture, 3. a second userData argument, 4. a 0755 area: all
- *      stay "disabled" with no journal and no helper log;
- *   5. the synthetic construct: consent, five pages, relations, locate and
- *      filter, main full-id checks, refresh, revoke, recipient, reload, and
- *      the product Quit with an idle owned helper;
- *   6. the product Quit escalation with a helper ignoring EOF and TERM.
- * Exit evidence is only (a) the runner's own Electron ChildProcess `exit`
- * event and (b) main's journal of its own children's real `exit` events.
- * No process table is scanned. A missing journal or helper log counts as
- * "nothing started" only where that is expected (ENOENT); anything else is
- * a failure. The area is removed only after every owned exit was observed.
+ *   2. a 0644 fixture, 3. a second userData argument, 4. a 0755 area,
+ *   5. a legitimate private area whose record belongs to another run,
+ *   6. a private area without any record: all stay "disabled", the journal
+ *      and helper log are never created;
+ *   7. the synthetic construct: consent, five pages, relations, locate and
+ *      both filters, main full-id checks, refresh, revoke, recipient, reload,
+ *      and the product Quit with an idle owned helper;
+ *   8. the product Quit escalation with a helper ignoring EOF and TERM.
+ *
+ * Three facts are kept apart (codex-app-lifecycle.ts): a product Quit needs
+ * main's receipt (returned before Quit is scheduled) and the runner's own
+ * Electron child exiting with code 0 and no signal; a process exit alone is
+ * not a product Quit; test cleanup is labelled as such. Owned-helper exits
+ * come only from main's journal of its own children's real exit events, read
+ * by an observer that keeps the seen history as a prefix; no process table
+ * is scanned. Before every product Quit the live journal counter must show
+ * no failed write and exactly the observed lines; afterwards the ".failed"
+ * sentinel must not exist. The area is removed only when all of that held.
  *
  * `--real` (G3): prepared for a later reviewed run, never executed by the
- * author. See runCodexG3 (codex-g3-runner.ts) for the order: the private
- * sample is validated and bound before any profile metadata, evidence or
- * launch; the user chooses the directory and answers the native Codex sheet;
- * identity needs a unique short label plus main's exact full-id match.
+ * author. See runCodexG3 (codex-g3-runner.ts): the private sample is bound
+ * before any profile metadata, evidence or launch; the same per-run gate
+ * applies; the user chooses the directory and answers the native sheet.
  */
 import assert from "node:assert/strict";
 import {
   chmod,
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   realpath,
@@ -46,21 +55,34 @@ import {
   readCodexG3Spec,
   type CodexG3Sample,
 } from "../../src/main/codex-g3-sample.ts";
+import {
+  QUIT_RECEIPT,
+  cleanupOwnedApp,
+  launchOwned,
+  productQuit,
+  type OwnedApp,
+  type QuitOutcome,
+} from "./codex-app-lifecycle.ts";
 import { captureCodexProfileMetadata } from "./codex-g3-baseline.ts";
 import { runCodexG3, type G3Observation } from "./codex-g3-runner.ts";
 import {
+  OwnedJournalObserver,
   readJsonLines,
-  summarizeOwnedChildren,
+  type RunSummary,
 } from "./codex-owned-journal.ts";
+import { createCodexTestRun, newLaunchId } from "./codex-test-run.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const userDataFlag = "--workbench-test-user-data=";
 const syntheticFlag = "--workbench-test-codex-synthetic=";
 const g3Flag = "--workbench-test-codex-g3-spec=";
 const g3ShaFlag = "--workbench-test-codex-g3-sha256=";
+const runFlag = "--workbench-test-codex-run=";
+const launchFlag = "--workbench-test-codex-launch=";
 const projectName = "Codex 目录验收项目";
 const version = "0.171.0-alpha.13";
 const sentinel = "SENTINEL-P3";
+const quitLimit = 30_000;
 
 /** The frozen helper's ids. P and S share their first 8 hex digits. */
 const ids = {
@@ -85,9 +107,11 @@ interface Area {
   fixture: string;
   journal: string;
   helperLog: string;
+  runId: string | null;
+  observer: OwnedJournalObserver;
 }
 
-async function prepareArea(): Promise<Area> {
+async function prepareArea(options: { record: boolean }): Promise<Area> {
   const dir = await realpath(
     await mkdtemp(join(tmpdir(), "workbench-codex-catalog-")),
   );
@@ -109,6 +133,7 @@ async function prepareArea(): Promise<Area> {
   await writeFile(fixture, JSON.stringify({ home, appRoot, executable }), {
     mode: 0o600,
   });
+  const journal = join(dir, "codex-owned-children.jsonl");
   return {
     dir,
     userData,
@@ -116,18 +141,29 @@ async function prepareArea(): Promise<Area> {
     codexHome,
     project,
     fixture,
-    journal: join(dir, "codex-owned-children.jsonl"),
+    journal,
     helperLog: join(codexHome, "fake-log.jsonl"),
+    runId: options.record ? await createCodexTestRun(dir, userData) : null,
+    observer: new OwnedJournalObserver(journal),
+  };
+}
+
+/** Run and launch flags for one launch in `area` (runId may be overridden). */
+function bound(area: Area, runId = area.runId ?? newLaunchId()) {
+  const launchId = newLaunchId();
+  return {
+    launchId,
+    args: [`${runFlag}${runId}`, `${launchFlag}${launchId}`],
   };
 }
 
 interface Launched {
   app: ElectronApplication;
   page: Page;
-  /** Resolves with the runner's own Electron child's real exit. */
-  exited: Promise<{ code: number | null; signal: string | null }>;
+  owned: OwnedApp;
 }
 
+/** Launch and reclaim a started-but-not-ready instance (PartialLaunchError). */
 async function launch(
   userData: string,
   extra: string[],
@@ -135,63 +171,58 @@ async function launch(
 ): Promise<Launched> {
   const { _electron: electron } = await import("playwright");
   const electronPath: string = createRequire(import.meta.url)("electron");
-  const app = await electron.launch({
-    executablePath: electronPath,
-    args: [
-      root,
-      `${userDataFlag}${userData}`,
-      ...(options.hidden ? ["--workbench-test-hidden"] : []),
-      ...extra,
-    ],
-    cwd: root,
-    env: { HOME: options.home, NODE_ENV: "test" },
-    chromiumSandbox: true,
-    timeout: 20_000,
-  });
-  const child = app.process();
-  const exited = new Promise<{ code: number | null; signal: string | null }>(
-    (resolve) => {
-      if (child.exitCode !== null || child.signalCode !== null)
-        resolve({ code: child.exitCode, signal: child.signalCode });
-      else child.once("exit", (code, signal) => resolve({ code, signal }));
+  const { app: owned, ready } = await launchOwned(
+    async () => {
+      const app = await electron.launch({
+        executablePath: electronPath,
+        args: [
+          root,
+          `${userDataFlag}${userData}`,
+          ...(options.hidden ? ["--workbench-test-hidden"] : []),
+          ...extra,
+        ],
+        cwd: root,
+        env: { HOME: options.home, NODE_ENV: "test" },
+        chromiumSandbox: true,
+        timeout: 20_000,
+      });
+      const child = app.process();
+      const exited = new Promise<{
+        code: number | null;
+        signal: string | null;
+      }>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null)
+          resolve({ code: child.exitCode, signal: child.signalCode });
+        else child.once("exit", (code, signal) => resolve({ code, signal }));
+      });
+      const handle: OwnedApp & { electron: ElectronApplication } = {
+        electron: app,
+        // main replies with the receipt first, then schedules Quit.
+        requestQuit: () =>
+          app.evaluate(({ app }, receipt) => {
+            setTimeout(() => app.quit(), 50);
+            return receipt;
+          }, QUIT_RECEIPT),
+        exited,
+        hasExited: () => child.exitCode !== null || child.signalCode !== null,
+        kill: () => {
+          child.kill("SIGKILL");
+        },
+        close: () => app.close(),
+      };
+      return handle;
     },
+    async (handle) => {
+      const page = await handle.electron.firstWindow({ timeout: 10_000 });
+      page.setDefaultTimeout(options.hidden ? 8_000 : 300_000);
+      await page.waitForFunction(
+        () => document.getElementById("startup-status")?.textContent === "",
+      );
+      return page;
+    },
+    quitLimit,
   );
-  const page = await app.firstWindow({ timeout: 10_000 });
-  page.setDefaultTimeout(options.hidden ? 8_000 : 300_000);
-  await page.waitForFunction(
-    () => document.getElementById("startup-status")?.textContent === "",
-  );
-  return { app, page, exited };
-}
-
-/**
- * The product Quit entry (app.quit, as ⌘Q does). exitObserved only when the
- * runner's own Electron child really exited within the limit. Playwright's
- * close() is never used for this: it is test cleanup, not the product path.
- */
-async function productQuit(launched: Launched, ms = 30_000) {
-  try {
-    await launched.app.evaluate(({ app }) => {
-      setImmediate(() => app.quit());
-    });
-  } catch {
-    // The process may already be leaving; the exit event decides.
-  }
-  const timeout = new Promise<null>((resolve) =>
-    setTimeout(() => resolve(null), ms).unref(),
-  );
-  const result = await Promise.race([launched.exited, timeout]);
-  return { exitObserved: result !== null, result };
-}
-
-/** Test cleanup only (never reported as a product Quit). */
-async function cleanupApp(launched: Launched) {
-  try {
-    launched.app.process().kill("SIGKILL");
-  } catch {
-    // Already gone.
-  }
-  await launched.app.close().catch(() => {});
+  return { app: owned.electron, page: ready, owned };
 }
 
 /** Answer only native dialogs, inside main; record Codex sheet options. */
@@ -246,16 +277,35 @@ function codexSheets(app: ElectronApplication) {
   );
 }
 
+type Marker = {
+  kind: string;
+  specSha256?: string;
+  launchId?: string;
+  journal?: () => { written: number; failed: number };
+};
+
 /** What main actually built (main-only marker, read via main evaluation). */
 function construct(app: ElectronApplication) {
-  return app.evaluate(
-    ({ app }) =>
-      (
-        app as unknown as {
-          codexCatalogConstructForTest?: { kind: string; specSha256?: string };
-        }
-      ).codexCatalogConstructForTest ?? { kind: "absent" },
-  );
+  return app.evaluate(({ app }) => {
+    const marker = (app as unknown as { codexCatalogConstructForTest?: Marker })
+      .codexCatalogConstructForTest;
+    if (!marker) return { kind: "absent" };
+    const picked: { kind: string; specSha256?: string; launchId?: string } = {
+      kind: marker.kind,
+    };
+    if (marker.specSha256 !== undefined) picked.specSha256 = marker.specSha256;
+    if (marker.launchId !== undefined) picked.launchId = marker.launchId;
+    return picked;
+  });
+}
+
+/** Live journal counters of the synthetic construct (null if none). */
+function journalHealth(app: ElectronApplication) {
+  return app.evaluate(({ app }) => {
+    const marker = (app as unknown as { codexCatalogConstructForTest?: Marker })
+      .codexCatalogConstructForTest;
+    return marker?.journal ? marker.journal() : null;
+  });
 }
 
 /** Main's exact full-id answer; full ids never enter a Page call. */
@@ -309,12 +359,12 @@ async function openExistingProject(page: Page) {
   await page.getByRole("heading", { name: projectName, exact: true }).waitFor();
 }
 
-let projectCreated = false;
-/** The project persists in the shared userData across the launches. */
-async function enterProject(page: Page, projectPath: string) {
-  if (projectCreated) return openExistingProject(page);
-  await createProject(page, projectPath);
-  projectCreated = true;
+/** Each userData keeps its project across launches. */
+const projects = new Set<string>();
+async function enterProject(page: Page, area: Area) {
+  if (projects.has(area.userData)) return openExistingProject(page);
+  await createProject(page, area.project);
+  projects.add(area.userData);
 }
 
 function catalog(page: Page) {
@@ -366,23 +416,26 @@ function catalog(page: Page) {
 
 type Catalog = ReturnType<typeof catalog>;
 
-/** Strict reads of the owned evidence; "invalid" always fails. */
-async function journalSummary(area: Area) {
-  const read = await readJsonLines(area.journal);
-  if (read.status === "missing") return "missing" as const;
-  assert.equal(read.status, "ok", "the owned journal must be readable");
-  if (read.status !== "ok") throw new Error("unreachable");
-  const summary = summarizeOwnedChildren(read.entries);
-  assert.ok(summary, "the owned journal must be well ordered");
-  return summary;
-}
-
+/** Strict helper log read; "invalid" fails, "missing" is returned. */
 async function helperLog(area: Area) {
   const read = await readJsonLines(area.helperLog);
   if (read.status === "missing") return "missing" as const;
   assert.equal(read.status, "ok", "the helper log must be readable");
   if (read.status !== "ok") throw new Error("unreachable");
   return read.entries;
+}
+
+/** This launch's journal summary through the area's history observer. */
+async function launchSummary(
+  area: Area,
+  launchId: string,
+): Promise<RunSummary> {
+  const read = await area.observer.read({ allowMissing: false });
+  assert.equal(read.status, "ok", "the owned journal must stay provable");
+  if (read.status !== "ok") throw new Error("unreachable");
+  const summary = read.summary.perRun[launchId];
+  assert.ok(summary, "this launch journaled its construct line");
+  return summary;
 }
 
 async function until(check: () => Promise<boolean>, ms = 8_000) {
@@ -394,17 +447,8 @@ async function until(check: () => Promise<boolean>, ms = 8_000) {
   return check();
 }
 
-/** Children spawned so far; the journal must exist in the synthetic run. */
-async function spawnedCount(area: Area) {
-  const summary = await journalSummary(area);
-  assert.notEqual(summary, "missing", "the synthetic construct journals");
-  return summary === "missing" ? -1 : summary.spawned;
-}
-
-const allExited = async (area: Area) => {
-  const summary = await journalSummary(area);
-  return summary !== "missing" && summary.unexited === 0;
-};
+const allExited = (area: Area, launchId: string) => async () =>
+  (await launchSummary(area, launchId)).unexited === 0;
 
 const results: Array<[string, "PASS" | "FAIL", string?]> = [];
 async function step(name: string, body: () => Promise<void>) {
@@ -417,22 +461,74 @@ async function step(name: string, body: () => Promise<void>) {
   }
 }
 
-/** Launches 1–4: every one must stay disabled and start nothing. */
-async function disabledConstruct(
-  area: Area,
-  extra: string[],
-  name: string,
-): Promise<boolean> {
+/** Every launch's product Quit outcome, kept for the final decision. */
+const quits: QuitOutcome[] = [];
+
+/**
+ * End a launch through the product Quit. For a synthetic launch the live
+ * journal counters must first prove that nothing was dropped. Test cleanup
+ * runs only when the product Quit did not end the process, and is labelled.
+ */
+async function finish(
+  launched: Launched,
+  synthetic?: { area: Area; launchId: string },
+) {
+  if (synthetic) {
+    const health = await journalHealth(launched.app);
+    const summary = await launchSummary(synthetic.area, synthetic.launchId);
+    assert.ok(health, "the synthetic construct exposes its journal counters");
+    assert.equal(health.failed, 0, "no journal write failed");
+    assert.equal(
+      health.written,
+      1 + summary.spawned + summary.exited,
+      "every journal line written was observed",
+    );
+  }
+  const outcome = await productQuit(launched.owned, quitLimit);
+  quits.push(outcome);
+  if (!outcome.exited) {
+    const cleanup = await cleanupOwnedApp(launched.owned, quitLimit);
+    console.log(
+      `测试清理（非产品退出）：观察到退出 ${String(cleanup.exitObserved)}`,
+    );
+  }
+  assert.equal(
+    outcome.productQuit,
+    true,
+    `product Quit (${outcome.reason}, code ${String(outcome.code)}, signal ${String(outcome.signal)})`,
+  );
+  if (synthetic) {
+    assert.equal(
+      (await launchSummary(synthetic.area, synthetic.launchId)).unexited,
+      0,
+      "every owned helper of this launch exited",
+    );
+    await assertNoJournalFailure(synthetic.area);
+  }
+}
+
+async function assertNoJournalFailure(area: Area) {
+  try {
+    await lstat(`${area.journal}.failed`);
+  } catch (error) {
+    assert.equal((error as NodeJS.ErrnoException).code, "ENOENT");
+    return;
+  }
+  assert.fail("main reported a failed journal write");
+}
+
+/** Launches 1–6: every one must stay disabled and start nothing. */
+async function disabledConstruct(area: Area, extra: string[], name: string) {
   const launched = await launch(area.userData, extra, {
     hidden: true,
     home: area.home,
   });
-  let exitObserved = false;
+  let ended = false;
   try {
     await stubDialogs(launched.app, area.project);
     await step(name, async () => {
       assert.deepEqual(await construct(launched.app), { kind: "off" });
-      await enterProject(launched.page, area.project);
+      await enterProject(launched.page, area);
       const view = catalog(launched.page);
       await view.enter();
       await view.codex.getByRole("status").first().waitFor();
@@ -444,23 +540,25 @@ async function disabledConstruct(
         0,
       );
       assert.equal(await view.status(view.claude), "尚未允许读取");
-      // Strict: never created (ENOENT), not unreadable.
-      assert.equal(await journalSummary(area), "missing");
+      // Strict: never created (ENOENT), not unreadable or emptied.
+      assert.equal(
+        (await area.observer.read({ allowMissing: true })).status,
+        "missing",
+      );
       assert.equal(await helperLog(area), "missing");
       await view.leave();
-      const quit = await productQuit(launched);
-      exitObserved = quit.exitObserved;
-      assert.equal(quit.exitObserved, true, "product Quit exited");
+      ended = true;
+      await finish(launched);
     });
   } finally {
-    if (!exitObserved) await cleanupApp(launched);
+    if (!ended) await cleanupOwnedApp(launched.owned, quitLimit);
   }
-  return exitObserved;
 }
 
 async function walkFivePages(
   app: ElectronApplication,
   area: Area,
+  launchId: string,
   view: Catalog,
 ) {
   await step("P3-02 consent cancel then allow", async () => {
@@ -482,16 +580,24 @@ async function walkFivePages(
     assert.ok(sheet!.detail!.includes(version));
     assert.ok(!sheet!.detail!.includes("Claude"));
     // The construct line exists; nothing may have been spawned.
-    assert.equal(await spawnedCount(area), 0, "cancel starts nothing");
+    assert.equal(
+      (await launchSummary(area, launchId)).spawned,
+      0,
+      "cancel starts nothing",
+    );
     await answerCodex(app, 1);
     await view.button("允许读取 Codex 会话").click();
     await view.button("刷新").waitFor();
     assert.equal(await view.status(view.codex), "已允许，尚未读取");
-    assert.equal(await spawnedCount(area), 0, "a grant starts nothing");
+    assert.equal(
+      (await launchSummary(area, launchId)).spawned,
+      0,
+      "a grant starts nothing",
+    );
   });
 
   await step(
-    "P3-04/05/06 five pages, relations, locate and filter",
+    "P3-04/05/06 five pages, relations, locate and filters",
     async () => {
       await view.button("刷新").click();
       await view.observed(1);
@@ -567,16 +673,21 @@ async function walkFivePages(
         true,
       );
 
-      // A parent hidden by the filter is reported, not silently selected; the
-      // hint disappears when the filter shows it again.
+      // A parent hidden by the filter is reported, not silently selected;
+      // the hint disappears when the filter shows it again.
       const filter = view.codex.getByLabel("筛选已加载记录");
       await filter.selectOption("no");
       assert.equal(await view.row("0193aaaa", "已归档").count(), 0);
       await c.getByRole("button", { name: `定位父会话 ${pLabel}` }).click();
       const hint = view.codex.getByText("父会话已加载，但被当前筛选隐藏");
       await hint.waitFor();
+      // Explicit archived filter: only the three archived rows, no active C.
+      await filter.selectOption("yes");
+      assert.equal(await view.row("0194cccc").count(), 0);
+      assert.equal(await view.list.getByRole("listitem").count(), 3);
       await filter.selectOption("all");
       await hint.waitFor({ state: "hidden" });
+      assert.equal(await view.list.getByRole("listitem").count(), 6);
       const log = await helperLog(area);
       assert.notEqual(log, "missing");
       assert.equal(
@@ -603,8 +714,6 @@ async function walkFivePages(
       const miss = { matched: false, count: 0 };
       for (const id of [ids.P, ids.S, ids.C, ids.F, ids.M, ids.U])
         assert.deepEqual(await mainMatch(app, viewId, id), hit, id);
-      // Excluded row, merely reserved parent, and a same-prefix id never
-      // returned: all misses, although "0193aaaa" is visible twice.
       for (const id of [ids.X, ids.missingParent, notPublished])
         assert.deepEqual(await mainMatch(app, viewId, id), miss, id);
     },
@@ -657,31 +766,32 @@ async function walkFivePages(
           );
         }),
       );
-      assert.ok(await until(() => allExited(area)), "owned helper exited");
-      const summary = await journalSummary(area);
-      assert.notEqual(summary, "missing");
-      if (summary !== "missing")
-        assert.deepEqual(summary.launches, ["preflight", "server"]);
+      assert.ok(await until(allExited(area, launchId)), "owned helper exited");
+      assert.deepEqual((await launchSummary(area, launchId)).launches, [
+        "preflight",
+        "server",
+      ]);
     },
   );
 }
 
-/** Launch 5: the synthetic construct end to end. */
-async function syntheticConstruct(area: Area): Promise<boolean> {
+/** Launch 7: the synthetic construct end to end. */
+async function syntheticConstruct(area: Area) {
+  const { launchId, args } = bound(area);
   const launched = await launch(
     area.userData,
-    [`${syntheticFlag}${area.fixture}`],
+    [`${syntheticFlag}${area.fixture}`, ...args],
     { hidden: true, home: area.home },
   );
   const { app, page } = launched;
-  let exitObserved = false;
+  let ended = false;
   try {
     await stubDialogs(app, area.project);
-    assert.deepEqual(await construct(app), { kind: "synthetic" });
-    await enterProject(page, area.project);
+    assert.deepEqual(await construct(app), { kind: "synthetic", launchId });
+    await enterProject(page, area);
     const view = catalog(page);
     await view.enter();
-    await walkFivePages(app, area, view);
+    await walkFivePages(app, area, launchId, view);
     const evidence = process.env.WORKBENCH_CODEX_UI_EVIDENCE;
     if (evidence && isAbsolute(evidence))
       await view.codex.screenshot({
@@ -699,20 +809,16 @@ async function syntheticConstruct(area: Area): Promise<boolean> {
           matched: true,
           count: 1,
         });
-        // The previous snapshot's ids are gone with it.
         assert.deepEqual(await mainMatch(app, viewId, ids.P), {
           matched: false,
           count: 0,
         });
-        const summary = await journalSummary(area);
-        assert.notEqual(summary, "missing");
-        if (summary !== "missing")
-          assert.deepEqual(summary.launches, [
-            "preflight",
-            "server",
-            "preflight",
-            "server",
-          ]);
+        assert.deepEqual((await launchSummary(area, launchId)).launches, [
+          "preflight",
+          "server",
+          "preflight",
+          "server",
+        ]);
       },
     );
 
@@ -728,7 +834,10 @@ async function syntheticConstruct(area: Area): Promise<boolean> {
           matched: false,
           count: 0,
         });
-        assert.ok(await until(() => allExited(area)), "owned helper exited");
+        assert.ok(
+          await until(allExited(area, launchId)),
+          "owned helper exited",
+        );
       },
     );
 
@@ -755,7 +864,7 @@ async function syntheticConstruct(area: Area): Promise<boolean> {
       await reopened.enter();
       await reopened.button("允许读取 Codex 会话").waitFor();
       assert.equal(await reopened.list.count(), 0);
-      assert.ok(await until(() => allExited(area)), "owned helper exited");
+      assert.ok(await until(allExited(area, launchId)), "owned helper exited");
     });
 
     await step(
@@ -766,16 +875,16 @@ async function syntheticConstruct(area: Area): Promise<boolean> {
         await reopened.button("允许读取 Codex 会话").click();
         await reopened.button("刷新").click();
         await reopened.observed(1);
-        const before = await journalSummary(area);
-        assert.ok(before !== "missing" && before.unexited === 1, "idle helper");
+        assert.equal(
+          (await launchSummary(area, launchId)).unexited,
+          1,
+          "idle helper",
+        );
         const eofBefore = (
           (await helperLog(area)) as Record<string, unknown>[]
         ).filter((entry) => entry.eof).length;
-        const quit = await productQuit(launched);
-        exitObserved = quit.exitObserved;
-        assert.equal(quit.exitObserved, true, "the app process exited");
-        const after = await journalSummary(area);
-        assert.ok(after !== "missing" && after.unexited === 0, "helper exited");
+        ended = true;
+        await finish(launched, { area, launchId });
         const eofAfter = (
           (await helperLog(area)) as Record<string, unknown>[]
         ).filter((entry) => entry.eof).length;
@@ -783,26 +892,30 @@ async function syntheticConstruct(area: Area): Promise<boolean> {
       },
     );
   } finally {
-    if (!exitObserved) await cleanupApp(launched);
+    if (!ended) await cleanupOwnedApp(launched.owned, quitLimit);
   }
-  return exitObserved;
 }
 
-/** Launch 6: helper ignores EOF and TERM; the product Quit must escalate. */
-async function quitEscalation(area: Area): Promise<boolean> {
+/** Launch 8: helper ignores EOF and TERM; the product Quit must escalate. */
+async function quitEscalation(area: Area) {
   await writeFile(
     join(area.codexHome, "fake-scenario.json"),
     JSON.stringify({ onEof: "ignore", onTerm: "ignore" }),
   );
+  const { launchId, args } = bound(area);
   const launched = await launch(
     area.userData,
-    [`${syntheticFlag}${area.fixture}`],
+    [`${syntheticFlag}${area.fixture}`, ...args],
     { hidden: true, home: area.home },
   );
-  let exitObserved = false;
+  let ended = false;
   try {
     await stubDialogs(launched.app, area.project);
     await step("P3-11 product Quit escalates EOF → TERM → KILL", async () => {
+      assert.deepEqual(await construct(launched.app), {
+        kind: "synthetic",
+        launchId,
+      });
       await openExistingProject(launched.page);
       const view = catalog(launched.page);
       await view.enter();
@@ -810,71 +923,91 @@ async function quitEscalation(area: Area): Promise<boolean> {
       await view.button("允许读取 Codex 会话").click();
       await view.button("刷新").click();
       await view.observed(1);
-      const before = await journalSummary(area);
-      assert.ok(before !== "missing" && before.unexited === 1, "idle helper");
-      const quit = await productQuit(launched, 40_000);
-      exitObserved = quit.exitObserved;
-      assert.equal(quit.exitObserved, true, "the app process exited");
-      const after = await journalSummary(area);
-      assert.ok(after !== "missing" && after.unexited === 0, "helper exited");
-      assert.equal(after.signals.at(-1), "SIGKILL", "escalated to KILL");
+      assert.equal(
+        (await launchSummary(area, launchId)).unexited,
+        1,
+        "idle helper",
+      );
+      ended = true;
+      await finish(launched, { area, launchId });
+      // The helper was killed as planned; the app itself quit normally.
+      assert.equal(
+        (await launchSummary(area, launchId)).signals.at(-1),
+        "SIGKILL",
+        "escalated to KILL",
+      );
     });
   } finally {
-    if (!exitObserved) await cleanupApp(launched);
+    if (!ended) await cleanupOwnedApp(launched.owned, quitLimit);
   }
-  return exitObserved;
 }
 
 async function verifySynthetic() {
-  const area = await prepareArea();
-  let clean = true;
+  const area = await prepareArea({ record: true });
+  const stale = await prepareArea({ record: true });
+  const unbound = await prepareArea({ record: false });
+  let clean = false;
   try {
-    clean &&= await disabledConstruct(
-      area,
-      [],
-      "P3-01 production construct is disabled",
-    );
+    await disabledConstruct(area, [], "P3-01 production construct is disabled");
     const loose = join(area.dir, "loose-fixture.json");
     await copyFile(area.fixture, loose);
     await chmod(loose, 0o644);
-    clean &&= await disabledConstruct(
+    await disabledConstruct(
       area,
-      [`${syntheticFlag}${loose}`],
+      [`${syntheticFlag}${loose}`, ...bound(area).args],
       "P3-01/I4 0644 fixture stays disabled",
     );
-    clean &&= await disabledConstruct(
+    await disabledConstruct(
       area,
-      [`${userDataFlag}${area.userData}`, `${syntheticFlag}${area.fixture}`],
+      [
+        `${userDataFlag}${area.userData}`,
+        `${syntheticFlag}${area.fixture}`,
+        ...bound(area).args,
+      ],
       "I4 a second userData argument stays disabled",
     );
     await chmod(area.dir, 0o755);
     try {
-      clean &&= await disabledConstruct(
+      await disabledConstruct(
         area,
-        [`${syntheticFlag}${area.fixture}`],
+        [`${syntheticFlag}${area.fixture}`, ...bound(area).args],
         "I4 a non-private area stays disabled",
       );
     } finally {
       await chmod(area.dir, 0o700);
     }
-    clean &&= await syntheticConstruct(area);
-    clean &&= await quitEscalation(area);
-  } catch (error) {
-    clean = false;
-    throw error;
+    // A legitimate private area of another run: this run's id does not match.
+    await disabledConstruct(
+      stale,
+      [`${syntheticFlag}${stale.fixture}`, ...bound(stale, area.runId!).args],
+      "I4 a stale private area of another run stays disabled",
+    );
+    await disabledConstruct(
+      unbound,
+      [`${syntheticFlag}${unbound.fixture}`, ...bound(unbound).args],
+      "I4 a private area without a run record stays disabled",
+    );
+    await syntheticConstruct(area);
+    await quitEscalation(area);
+    clean = quits.every((outcome) => outcome.productQuit);
   } finally {
     for (const [name, outcome, note] of results)
       console.log(`${outcome} ${name}${note ? ` — ${note}` : ""}`);
-    // Remove the area only when every owned exit was observed.
-    const summary = await journalSummary(area).catch(() => undefined);
-    const childrenGone =
-      summary === "missing" ||
-      (summary !== undefined && summary.unexited === 0);
-    if (clean && childrenGone)
-      await rm(area.dir, { recursive: true, force: true });
-    else {
-      console.log(`保留合成测试区以便核查：${area.dir}`);
-      process.exitCode = 1;
+    // Remove an area only when its journal stayed provable with every owned
+    // child exited and every product Quit succeeded.
+    for (const each of [area, stale, unbound]) {
+      const read = await each.observer
+        .read({ allowMissing: true })
+        .catch(() => ({ status: "invalid" as const }));
+      const childrenGone =
+        read.status === "missing" ||
+        (read.status === "ok" && read.summary.unexited === 0);
+      if (clean && childrenGone)
+        await rm(each.dir, { recursive: true, force: true });
+      else {
+        console.log(`保留合成测试区以便核查：${each.dir}`);
+        process.exitCode = 1;
+      }
     }
   }
 }
@@ -896,15 +1029,22 @@ async function verifyG3(specPath: string) {
           }),
       };
     },
-    launch: async (bound) => {
+    launch: async (sample) => {
       const area = await realpath(
         await mkdtemp(join(tmpdir(), "workbench-g3-")),
       );
       const userData = join(area, "workbench");
       await mkdir(userData, { mode: 0o700 });
+      // The same per-run gate as G2: a fresh record, one launch id.
+      const runId = await createCodexTestRun(area, userData);
       const launched = await launch(
         userData,
-        [`${g3Flag}${specPath}`, `${g3ShaFlag}${bound.sha256}`],
+        [
+          `${g3Flag}${specPath}`,
+          `${g3ShaFlag}${sample.sha256}`,
+          `${runFlag}${runId}`,
+          `${launchFlag}${newLaunchId()}`,
+        ],
         { hidden: false, home: homedir() },
       );
       const view = catalog(launched.page);
@@ -918,7 +1058,7 @@ async function verifyG3(specPath: string) {
         construct: () => construct(launched.app),
         observe: async (samples: readonly CodexG3Sample[]) => {
           console.log("请在原生选择框中亲自选择本次获准的项目目录。");
-          await createProject(launched.page, bound.spec.projectPath);
+          await createProject(launched.page, sample.spec.projectPath);
           await view.enter();
           await view.button("允许读取 Codex 会话").waitFor();
           console.log(
@@ -936,13 +1076,13 @@ async function verifyG3(specPath: string) {
           if (await filter.count()) await filter.selectOption("all");
           const viewId = await view.viewId();
           const observations: G3Observation[] = [];
-          for (const sample of samples) {
-            const rows = view.prefixRows(sample.threadId.slice(0, 8));
+          for (const each of samples) {
+            const rows = view.prefixRows(each.threadId.slice(0, 8));
             const prefixRows = await rows.count();
             const { matched } = await mainMatch(
               launched.app,
               viewId,
-              sample.threadId,
+              each.threadId,
             );
             let row: G3Observation["row"];
             if (prefixRows === 1) {
@@ -973,10 +1113,8 @@ async function verifyG3(specPath: string) {
           await view.button("撤回读取权限").click();
           await view.button("允许读取 Codex 会话").waitFor();
           let mainMisses = 0;
-          for (const sample of samples)
-            if (
-              !(await mainMatch(launched.app, viewId, sample.threadId)).matched
-            )
+          for (const each of samples)
+            if (!(await mainMatch(launched.app, viewId, each.threadId)).matched)
               mainMisses++;
           return {
             rows: await view.codex.getByRole("listitem").count(),
@@ -984,12 +1122,12 @@ async function verifyG3(specPath: string) {
           };
         },
         quit: async () => {
-          const quit = await productQuit(launched, 60_000);
-          if (quit.exitObserved)
+          const outcome = await productQuit(launched.owned, 60_000);
+          if (outcome.productQuit)
             await rm(area, { recursive: true, force: true });
-          return { exitObserved: quit.exitObserved };
+          return outcome;
         },
-        cleanup: () => cleanupApp(launched),
+        cleanup: () => cleanupOwnedApp(launched.owned, 60_000),
       };
     },
   });
@@ -998,7 +1136,7 @@ async function verifyG3(specPath: string) {
     {},
   );
   console.log(
-    `G3 ${report.verdict}${report.reason ? `（${report.reason}）` : ""}：样本判定 ${JSON.stringify(counts)}；撤权清空 ${String(report.revokeCleared)}；观察到应用退出 ${String(report.appExitObserved)}；样本未变 ${String(report.sampleUnchanged)}；资料目录元数据 ${report.baseline?.verdict ?? "未取"}。`,
+    `G3 ${report.verdict}${report.reason ? `（${report.reason}）` : ""}：样本判定 ${JSON.stringify(counts)}；撤权清空 ${String(report.revokeCleared)}；产品退出 ${report.appQuit ? `${report.appQuit.reason}/${String(report.appQuit.code)}/${String(report.appQuit.signal)}` : "未启动"}；部分启动 ${report.partialLaunch ? String(report.partialLaunch.exitObserved) : "无"}；样本未变 ${String(report.sampleUnchanged)}；资料目录元数据 ${report.baseline?.verdict ?? "未取"}。`,
   );
   if (report.verdict !== "PASS") process.exitCode = 1;
 }

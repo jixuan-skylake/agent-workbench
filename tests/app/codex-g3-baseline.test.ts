@@ -20,7 +20,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   captureCodexProfileMetadata,
   compareCodexProfileMetadata,
@@ -212,4 +212,96 @@ it("is UNKNOWN when either side is incomplete without a definitive failure", asy
   const after = await captureCodexProfileMetadata(home);
   expect(compareCodexProfileMetadata(before, after).verdict).toBe("UNKNOWN");
   expect(compareCodexProfileMetadata(after, before).verdict).toBe("UNKNOWN");
+});
+
+describe("R2: listed entries, required state database and link order", () => {
+  /** Wrap the real fs so one listed entry vanishes before its lstat. */
+  function vanishing(name: string): BaselineFs {
+    return {
+      lstat: async (path) => {
+        if (path.endsWith(`/${name}`)) {
+          const error = new Error("gone") as NodeJS.ErrnoException;
+          error.code = "ENOENT";
+          throw error;
+        }
+        return lstat(path, { bigint: true });
+      },
+      readdir: (path) => readdir(path),
+      realpath: (path) => realpath(path),
+    };
+  }
+
+  for (const name of ["config.toml", "installation_id", "skills"]) {
+    it(`treats a listed ${name} that vanished as incomplete, not absent`, async () => {
+      const home = await profile();
+      const before = await captureCodexProfileMetadata(home);
+      const vanished = await captureCodexProfileMetadata(home, vanishing(name));
+      expect(vanished.complete, name).toBe(false);
+      // As an after snapshot: no definitive failure, so UNKNOWN.
+      expect(compareCodexProfileMetadata(before, vanished).verdict).toBe(
+        "UNKNOWN",
+      );
+      // A definitive failure observed alongside stays FAIL.
+      await writeFile(join(home, "extra.sqlite"), "SENTINEL");
+      const withNew = await captureCodexProfileMetadata(home, vanishing(name));
+      expect(compareCodexProfileMetadata(before, withNew).verdict).toBe("FAIL");
+    });
+  }
+
+  it("keeps a genuinely absent optional entry complete", async () => {
+    const home = await profile();
+    await rm(join(home, "config.toml"));
+    await rm(join(home, "installation_id"));
+    await rm(join(home, "skills"), { recursive: true });
+    expect(await captureCodexProfileMetadata(home)).toMatchObject({
+      complete: true,
+      problems: [],
+    });
+  });
+
+  it("requires an existing regular state database", async () => {
+    const home = await profile();
+    await rm(join(home, "state_5.sqlite"));
+    await rm(join(home, "state_5.sqlite-wal"));
+    const missing = await captureCodexProfileMetadata(home);
+    expect(missing.complete).toBe(false);
+    expect(missing.problems).toContain("state-database-missing");
+    await mkdir(join(home, "state_5.sqlite"));
+    const notFile = await captureCodexProfileMetadata(home);
+    expect(notFile.complete).toBe(false);
+    expect(notFile.problems).toContain("state-database-not-file");
+  });
+
+  it("reports a state database removed after a complete before as FAIL", async () => {
+    const home = await profile();
+    const before = await captureCodexProfileMetadata(home);
+    await rm(join(home, "state_5.sqlite"));
+    const after = await captureCodexProfileMetadata(home);
+    expect(after.complete).toBe(false);
+    expect(compareCodexProfileMetadata(before, after).verdict).toBe("FAIL");
+  });
+
+  it("never resolves a profile root that lstat shows to be a link", async () => {
+    const home = await profile();
+    const link = join(root!, "linked-home");
+    await symlink(home, link);
+    const calls: string[] = [];
+    const recording: BaselineFs = {
+      lstat: async (path) => {
+        calls.push(`lstat:${path === link ? "root" : "other"}`);
+        return lstat(path, { bigint: true });
+      },
+      readdir: async (path) => {
+        calls.push("readdir");
+        return readdir(path);
+      },
+      realpath: async (path) => {
+        calls.push("realpath");
+        return realpath(path);
+      },
+    };
+    const captured = await captureCodexProfileMetadata(link, recording);
+    expect(captured.problems).toContain("root-not-directory");
+    expect(calls).toEqual(["lstat:root"]);
+  });
 });
