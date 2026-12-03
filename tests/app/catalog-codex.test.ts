@@ -888,3 +888,194 @@ describe("Codex combined budget bound (R1-2)", () => {
     }
   });
 });
+
+/**
+ * R2: a trusted port may react to the session AbortSignal synchronously,
+ * re-entering the catalog before abort() returns. Whatever the callback did,
+ * the interrupted operation must not publish rows, a continuation or coverage,
+ * must not start a new port read or verification, and must not overwrite the
+ * newer cleared state.
+ */
+type Reentry =
+  | "none"
+  | "capture-lock"
+  | "revoke"
+  | "close"
+  | "drop-owner"
+  | "navigate"
+  | "refresh";
+
+function reenter(
+  f: ReturnType<typeof fixture>,
+  codex: CatalogTarget,
+  action: Reentry,
+  nested: Array<Promise<Result<CatalogPage>>>,
+) {
+  if (action === "capture-lock")
+    f.catalog.invalidateSource(f.owner, "codex", "capture-locked");
+  if (action === "revoke") void f.catalog.revoke(f.owner, codex);
+  if (action === "close") void f.catalog.close(f.owner, 1);
+  if (action === "drop-owner") f.catalog.dropOwner(f.owner);
+  if (action === "navigate") void f.catalog.open(f.owner, 1, projectA);
+  if (action === "refresh") nested.push(f.refresh(codex));
+}
+
+/** A sealed response carries no rows, continuation or page coverage. */
+function expectSealed(result: Result<CatalogPage>, label: string) {
+  if (!result.ok) return;
+  expect(result.value.rows, label).toEqual([]);
+  expect(result.value.continuation, label).toBe(null);
+  expect(result.value.coverage.pageRawCount, label).toBe(0);
+  expect(result.value.coverage.totalVisible, label).toBe(0);
+}
+
+describe("Codex synchronous abort re-entry (R2)", () => {
+  const actions: Reentry[] = [
+    "none",
+    "capture-lock",
+    "revoke",
+    "close",
+    "drop-owner",
+    "navigate",
+    "refresh",
+  ];
+
+  for (const terminal of ["end", "budget"] as const) {
+    for (const action of actions) {
+      it(`seals a ${terminal} page when its abort callback does ${action}`, async () => {
+        let aborts = 0;
+        const nested: Array<Promise<Result<CatalogPage>>> = [];
+        const lastCall = terminal === "end" ? 2 : 41;
+        const f = fixture((call) => {
+          if (call.index === lastCall)
+            call.signal.addEventListener("abort", () => {
+              aborts++;
+              reenter(f, codex, action, nested);
+            });
+          if (call.index > lastCall)
+            return ok(cursorPage([session(id(77_000 + call.index))], "n1"));
+          if (terminal === "budget") return reviewFill(call);
+          return call.position.lane === "active"
+            ? ok(cursorPage([session(id(1))], null))
+            : ok(cursorPage([session(id(2))], null));
+        });
+        const { codex } = await f.grant();
+        let page = value(await f.refresh(codex));
+        while (f.cursorCalls.length < lastCall - 1)
+          page = value(await f.next(codex, page));
+        const result = await f.next(codex, page);
+        expect(aborts).toBe(1);
+
+        if (action === "none") {
+          // Without re-entry the final page is still published normally.
+          const final = value(result);
+          expect(final.rows).toHaveLength(1);
+          expect(final.continuation).toBe(null);
+          expect(final.state).toMatchObject({
+            status: "partial",
+            reason: terminal === "end" ? "partial-coverage" : "budget",
+          });
+          return;
+        }
+        expectSealed(result, `${terminal}/${action}`);
+        if (action === "capture-lock" || action === "revoke") {
+          expect(f.notices.at(-1)!.state).toMatchObject({
+            status: "ungranted",
+            reason: action === "capture-lock" ? "capture-locked" : null,
+          });
+          expect((await f.refresh(codex)).ok).toBe(false);
+        }
+        if (action === "refresh") {
+          // The nested refresh is a new, independent session that stays live.
+          const fresh = value(await nested[0]!);
+          expect(fresh.rows).toHaveLength(1);
+          const newCall = f.cursorCalls[lastCall]!;
+          expect(newCall.position).toEqual({ lane: "active", cursor: null });
+          expect(newCall.signal.aborted).toBe(false);
+        }
+      });
+    }
+  }
+
+  it("orders a callback's change after the revocation whose abort triggered it", async () => {
+    const f = fixture((call) => {
+      call.signal.addEventListener("abort", () =>
+        f.catalog.invalidateSource(f.owner, "codex", "capture-locked"),
+      );
+      return ok(cursorPage([session(id(1))], "a1"));
+    });
+    const { codex } = await f.grant();
+    value(await f.refresh(codex));
+    const before = f.notices.length;
+    const revoked = value(await f.catalog.revoke(f.owner, codex)).state;
+    const notices = f.notices.slice(before).map(({ state }) => state);
+    // The revocation is committed and announced first; the lock set by the
+    // session's abort listener follows it and is the state that remains.
+    expect(notices.map(({ reason }) => reason)).toEqual([
+      null,
+      "capture-locked",
+    ]);
+    expect(notices[1]!.revision).toBe(notices[0]!.revision + 1);
+    expect(revoked).toEqual(notices[1]);
+  });
+
+  for (const phase of ["idle", "pending"] as const) {
+    for (const action of ["capture-lock", "revoke", "close"] as const) {
+      it(`does not reinstall a session when the ${phase} refresh abort callback does ${action}`, async () => {
+        const held = Promise.withResolvers<Result<CodexScopedPage>>();
+        const entered = Promise.withResolvers<void>();
+        const verified: Array<string | undefined> = [];
+        const nested: Array<Promise<Result<CatalogPage>>> = [];
+        const f = fixture(
+          (call) => {
+            if (call.index === 1) {
+              call.signal.addEventListener("abort", () =>
+                reenter(f, codex, action, nested),
+              );
+              return ok(cursorPage([session(id(1))], "a1"));
+            }
+            if (call.index === 2)
+              return () => {
+                entered.resolve();
+                return held.promise;
+              };
+            return ok(cursorPage([session(id(3))], null));
+          },
+          {
+            verifyScope: async (scope) => {
+              verified.push((scope as { source?: string } | undefined)?.source);
+              return null;
+            },
+          },
+        );
+        const { codex } = await f.grant();
+        const first = value(await f.refresh(codex));
+        const stale = phase === "pending" ? f.next(codex, first) : undefined;
+        // Wait until the old page is really in flight at the port.
+        if (stale) await entered.promise;
+        const noticesBefore = f.notices.length;
+        const verifiedBefore = verified.length;
+
+        const replaced = await f.refresh(codex);
+        expect(replaced.ok).toBe(false);
+        held.resolve(ok(cursorPage([session(id(2))], "a2")));
+        if (stale) expect((await stale).ok).toBe(false);
+
+        // No new session read or verification ran, never with an undefined scope.
+        expect(f.cursorCalls).toHaveLength(phase === "pending" ? 2 : 1);
+        expect(verified.slice(verifiedBefore)).toEqual([]);
+        expect(verified.every((source) => source === "codex")).toBe(true);
+        // The cleared state is the last word; nothing set it back to reading.
+        const after = f.notices.slice(noticesBefore);
+        if (action !== "close") {
+          expect(after.map((notice) => notice.state.status)).toEqual([
+            "ungranted",
+          ]);
+          expect((await f.refresh(codex)).ok).toBe(false);
+        } else {
+          expect(after).toEqual([]);
+        }
+      });
+    }
+  }
+});

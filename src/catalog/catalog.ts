@@ -15,7 +15,11 @@
  *   references are mapped to (possibly reserved) keys.
  *   Each Codex snapshot is one read session with one stable AbortSignal that
  *   the port receives on every page. It is aborted when the session ends for
- *   any reason, even while no page is in flight (see listCursorPage).
+ *   any reason, even while no page is in flight (see listCursorPage). A port
+ *   may react to that abort synchronously and re-enter the catalog, so every
+ *   abort happens at a point where the catalog's own state is already
+ *   consistent, and a page that is about to be published re-checks its
+ *   identities after the abort returns.
  * A failure of one source clears only that source's grant.
  */
 import { randomUUID } from "node:crypto";
@@ -163,6 +167,11 @@ export interface CatalogPorts {
    * replaced, or the document owner is retired. This happens even when no page
    * is in flight, so the port must start stopping its reader on abort. A new
    * session always starts from the active lane with no vendor cursor.
+   *
+   * Abort listeners may synchronously revoke, capture-lock, refresh or close.
+   * The catalog tolerates this: a replaced or cleared read never publishes
+   * rows, never starts another read or verification, and never overwrites the
+   * newer cleared state.
    */
   listCursorPage?(
     scope: CodexBoundScope,
@@ -307,7 +316,14 @@ function snapshot(source: Source): Snapshot {
   };
 }
 
-function discardSnapshot(source: SourceRuntime): void {
+/**
+ * Unpublish and clear a snapshot. Returns its Codex session controller, which
+ * the caller must abort itself once its whole state change is committed. The
+ * abort is not done here because a port's abort listener can re-enter the
+ * catalog synchronously; aborting midway would let that callback observe (and
+ * then have overwritten) a half-finished transition.
+ */
+function discardSnapshot(source: SourceRuntime): AbortController | undefined {
   // A cancelled operation may still await its port. Clear its old maps now,
   // including Codex reservations, so a late page cannot revive old keys.
   const previous = source.snapshot;
@@ -317,9 +333,7 @@ function discardSnapshot(source: SourceRuntime): void {
   previous?.codex?.seen.clear();
   previous?.codex?.reserved.clear();
   previous?.codex?.parents.clear();
-  // Unpublished first, then tell the port that this exact session is over,
-  // whether or not one of its pages is still in flight.
-  previous?.codex?.session.abort();
+  return previous?.codex?.session;
 }
 
 /**
@@ -328,12 +342,8 @@ function discardSnapshot(source: SourceRuntime): void {
  * this asks for fewer rows instead of publishing past it; 0 means no request
  * can be made safely (one unit left cannot hold a row plus a possible parent).
  */
-function codexRequestLimit(
-  current: Snapshot,
-  walk: CodexWalk,
-  pageSize: number,
-): number {
-  const remaining = maxRawRows - current.rawRows - walk.reserved.size;
+function codexRequestLimit(used: number, pageSize: number): number {
+  const remaining = maxRawRows - used;
   return Math.max(0, Math.min(pageSize, Math.floor(remaining / 2)));
 }
 
@@ -768,8 +778,9 @@ export class Catalog {
     if (previous?.token === token) return previous.result;
 
     let current = runtime.snapshot;
+    let replaced: AbortController | undefined;
     if (token === null) {
-      discardSnapshot(runtime);
+      replaced = discardSnapshot(runtime);
       current = snapshot(target.source);
       runtime.snapshot = current;
     } else {
@@ -778,16 +789,9 @@ export class Catalog {
       current.continuation = null;
     }
 
+    // Captured before any port callback can run (see the abort below).
     const scope = runtime.scope;
     const controller = new AbortController();
-    // A Codex page is only cancelled together with its session (a refresh,
-    // clear or view retirement). Make that explicit so an aborted page can
-    // never leave its session signal live.
-    const session = current.codex?.session;
-    if (session)
-      controller.signal.addEventListener("abort", () => session.abort(), {
-        once: true,
-      });
     const operation: PendingRead = {
       token,
       controller,
@@ -799,6 +803,13 @@ export class Catalog {
     runtime.pending = operation;
     changeState(runtime, { status: "reading", reason: null });
     previous?.controller.abort();
+    // Commit point: the new snapshot, pending operation and reading state are
+    // all published before the replaced Codex session is told to stop. If its
+    // listener synchronously revokes, capture-locks or retires the view, that
+    // clears this new operation too; #fetchPage's first identity check then
+    // refuses it before any verification or port read, and the cleared state
+    // set by the callback stays the latest one.
+    replaced?.abort();
     return operation.result;
   }
 
@@ -856,11 +867,16 @@ export class Catalog {
 
   #retireView(view?: View): void {
     if (!view) return;
+    const sessions: AbortController[] = [];
     for (const source of view.sources.values()) {
-      discardSnapshot(source);
+      const session = discardSnapshot(source);
+      if (session) sessions.push(session);
       source.preparing?.abort();
       source.pending?.controller.abort();
     }
+    // The view is already detached by the caller; tell its Codex sessions to
+    // stop only after every source of the view has been retired.
+    for (const session of sessions) session.abort();
   }
 
   #clear(
@@ -878,7 +894,7 @@ export class Catalog {
     runtime.revocations++;
     runtime.preparing = undefined;
     runtime.pending = undefined;
-    discardSnapshot(runtime);
+    const session = discardSnapshot(runtime);
     if (notify) changeState(runtime, change);
     const cleared = { ...runtime.state };
     // Unpublish authority before cancelling any trusted port or notifying main.
@@ -896,7 +912,12 @@ export class Catalog {
         // A failed window send must preserve the cleared state and safe reply.
       }
     }
-    return cleared;
+    // The Codex session is told last, after authority is withdrawn and this
+    // change is published, so a synchronous listener sees a fully cleared
+    // source and any change it makes is ordered after this one. Return the
+    // state as it is now, which includes such a later change.
+    session?.abort();
+    return { ...runtime.state };
   }
 
   #verify(scope: BoundScope): Promise<CatalogFailureReason | null> {
@@ -915,7 +936,8 @@ export class Catalog {
     operation: PendingRead,
   ): R<CatalogPage> {
     // Object identities represent the view, grant and refresh generations.
-    // Check after each await and immediately before exposing a page.
+    // Check after each await, after any synchronous port callback (the Codex
+    // final-page abort) and immediately before exposing a page.
     const obsolete = () => {
       if (
         this.#documents.get(owner)?.view !== view ||
@@ -1044,8 +1066,12 @@ export class Catalog {
    * plan is committed, so no state ever holds more than 2000 units.
    *
    * Session: every page of this snapshot passes the same session signal. When
-   * no continuation is issued (end or budget) the session is aborted after the
-   * final page is committed; failures abort it through discardSnapshot.
+   * no continuation will be issued (end or budget) the session is aborted
+   * before the plan is committed, while this read is still the published
+   * pending operation, and every identity is re-checked after the abort
+   * returns: a listener that synchronously revoked, capture-locked, refreshed
+   * or retired the view has cleared or replaced this read, so nothing from the
+   * page is committed or returned. Failures abort the session in #clear.
    */
   async #fetchCodexPage(
     view: View,
@@ -1063,7 +1089,10 @@ export class Catalog {
       return interrupted("source-error");
     // A continuation is only issued while a safe request remains and a
     // refresh starts at the full budget, so this guard is never reached.
-    const limit = codexRequestLimit(current, walk, this.#pageSize);
+    const limit = codexRequestLimit(
+      current.rawRows + walk.reserved.size,
+      this.#pageSize,
+    );
     if (limit < 1) return interrupted("source-error");
 
     const result = await settle<Result<CodexScopedPage>>(
@@ -1164,7 +1193,22 @@ export class Catalog {
       newReserved.size;
     if (units > maxRawRows) return interrupted("invalid-response");
 
-    // Commit the plan.
+    // Another page is allowed only if a lane remains, pages remain, and a
+    // request of at least one row still fits after this page. Short or empty
+    // pages with a cursor continue; only the vendor's null ends a lane.
+    const more =
+      next !== null &&
+      current.scannedPages + 1 < maxPages &&
+      codexRequestLimit(units, this.#pageSize) >= 1;
+    if (!more) {
+      // Final page of this session: let the port stop its reader now rather
+      // than wait for an idle timeout, then re-check before committing.
+      walk.session.abort();
+      abandoned = obsolete();
+      if (abandoned) return abandoned;
+    }
+
+    // Commit the plan. Nothing below can run port code.
     for (const [id, key] of planned) current.rootKeys.set(id, key);
     for (const id of consumed) walk.reserved.delete(id);
     for (const [id, key] of newReserved) walk.reserved.set(id, key);
@@ -1175,13 +1219,6 @@ export class Catalog {
     walk.next = next;
 
     const duplicate = page.rows.length - rows.length;
-    // Another page is allowed only if a lane remains, pages remain, and a
-    // request of at least one row still fits. Short or empty pages with a
-    // cursor continue; only the vendor's null ends a lane.
-    const more =
-      next !== null &&
-      current.scannedPages < maxPages &&
-      codexRequestLimit(current, walk, this.#pageSize) >= 1;
     const budget = next !== null && !more;
     if (more) {
       current.continuation = randomUUID();
@@ -1198,9 +1235,6 @@ export class Catalog {
           ? "changed-while-paging"
           : "partial-coverage",
     });
-    // No further page will be requested in this session: let the port stop
-    // its reader now instead of waiting for an idle timeout.
-    if (!more) walk.session.abort();
 
     return success({
       viewId: view.id,

@@ -382,3 +382,37 @@ it("stops the adapter's idle read session through the real bridge on revoke and 
   b.removeWindow(win);
   expect(removed.aborted).toBe(true);
 });
+
+it("never returns rows from a final page whose abort callback set the capture lock (R2)", async () => {
+  codexList.mockImplementation(async (_scope, position, _limit, signal) => {
+    if (position.lane === "archived")
+      signal.addEventListener("abort", () =>
+        bridge!.setCatalogCaptureLock("codex", true),
+      );
+    return {
+      ok: true,
+      value: {
+        ...codexPage(null),
+        rows: position.lane === "archived" ? codexPage(null).rows : [],
+        rawCount: position.lane === "archived" ? 1 : 0,
+      },
+    };
+  });
+  const b = start({ codex: true, confirmCodex: async () => "approved" });
+  const { codex } = await open(b);
+  value(await b.invoke("grantCatalogSource", event(win), codex));
+  const first = value(
+    await b.invoke("readCatalog", event(win), { ...codex, mode: "refresh" }),
+  );
+  expect(first.continuation).toEqual(expect.any(String));
+  const last = await b.invoke("readCatalog", event(win), {
+    ...codex,
+    mode: "next",
+    continuation: first.continuation!,
+  });
+  expect(codexList).toHaveBeenCalledTimes(2);
+  if (last.ok) {
+    expect(last.value.rows).toEqual([]);
+    expect(last.value.continuation).toBe(null);
+  }
+});
