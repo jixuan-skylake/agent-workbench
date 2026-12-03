@@ -1079,3 +1079,66 @@ describe("Codex synchronous abort re-entry (R2)", () => {
     }
   }
 });
+
+describe("exact Codex session invalidation (P2)", () => {
+  it("clears only the grant whose current session the reader lost", async () => {
+    const f = fixture([
+      ok(cursorPage([session(id(1))], "a1")),
+      ok(cursorPage([session(id(2))], "b1")),
+    ]);
+    const { codex, claude } = await f.grant();
+    expect(value(await f.catalog.grant(f.owner, claude)).granted).toBe(true);
+    const stale = value(await f.refresh(codex));
+    const oldSession = f.cursorCalls[0]!.signal;
+    value(await f.refresh(codex));
+    const current = f.cursorCalls[1]!.signal;
+    const before = f.notices.length;
+
+    // An older session, an ended session or another document never clears it.
+    expect(
+      f.catalog.invalidateCodexSession(f.owner, oldSession, "source-error"),
+    ).toBe(false);
+    expect(
+      f.catalog.invalidateCodexSession(
+        Symbol("other"),
+        current,
+        "source-error",
+      ),
+    ).toBe(false);
+    expect(
+      f.catalog.invalidateCodexSession(
+        f.owner,
+        new AbortController().signal,
+        "timeout",
+      ),
+    ).toBe(false);
+    expect(f.notices.length).toBe(before);
+
+    expect(
+      f.catalog.invalidateCodexSession(f.owner, current, "source-error"),
+    ).toBe(true);
+    expect(f.notices.at(-1)).toMatchObject({
+      source: "codex",
+      state: { status: "interrupted", reason: "source-error" },
+    });
+    expect(current.aborted).toBe(true);
+    expect((await f.next(codex, stale)).ok).toBe(false);
+    expect((await f.refresh(codex)).ok).toBe(false);
+    // The independent Claude grant stays readable.
+    expect(value(await f.refresh(claude)).state.status).toBe("partial");
+  });
+
+  it("ignores a session that already ended normally", async () => {
+    const f = fixture([ok(cursorPage([session(id(1))], null))]);
+    const { codex } = await f.grant();
+    let page = value(await f.refresh(codex));
+    page = value(await f.next(codex, page));
+    expect(page.continuation).toBe(null);
+    const ended = f.cursorCalls[0]!.signal;
+    expect(ended.aborted).toBe(true);
+    expect(
+      f.catalog.invalidateCodexSession(f.owner, ended, "transport-lost"),
+    ).toBe(false);
+    expect(page.state.status).toBe("partial");
+  });
+});

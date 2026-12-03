@@ -325,22 +325,35 @@ describe("inbound classification", () => {
 });
 
 describe("initialize response", () => {
-  const expected = { codexHome: "/synthetic/home/.codex" };
+  // InitializeResponse fields per the pinned 0.171.0-alpha.13 schema (manifest
+  // 446f2dab…): codexHome, platformFamily, platformOs, userAgent. The G1 run
+  // observed a user agent containing the exact version token.
+  const version = "0.171.0-alpha.13";
+  const expected = { codexHome: "/synthetic/home/.codex", version };
   const valid = {
     codexHome: "/synthetic/home/.codex",
     platformFamily: "unix",
     platformOs: "macos",
-    userAgent: "agent_workbench/0.171.0-alpha.13",
+    userAgent: `agent_workbench/${version} (Mac OS 26.0.0; arm64) synthetic`,
   };
 
-  it("accepts the exact expected home on macOS", () => {
+  it("accepts the exact home and version token without keeping the user agent", () => {
     expect(readInitializeResult(valid, expected)).toEqual({
       codexHome: valid.codexHome,
-      userAgent: valid.userAgent,
     });
+    for (const userAgent of [
+      version,
+      `codex/${version}`,
+      `x ${version} y`,
+      `(${version})`,
+    ])
+      expect(
+        readInitializeResult({ ...valid, userAgent }, expected),
+        userAgent,
+      ).toEqual({ codexHome: valid.codexHome });
   });
 
-  it("rejects any other home spelling, platform or missing field", () => {
+  it("rejects any other home, platform, version token or user agent shape", () => {
     for (const change of [
       { codexHome: "/synthetic/home/.codex/" },
       { codexHome: "/synthetic/home/../home/.codex" },
@@ -349,15 +362,29 @@ describe("initialize response", () => {
       { platformFamily: "windows" },
       { userAgent: "" },
       { userAgent: 5 },
+      // The token must stand alone: no neighbouring word, dot or dash.
+      { userAgent: "codex/0.171.0-alpha.130" },
+      { userAgent: "codex/10.171.0-alpha.13" },
+      { userAgent: "codex/0.171.0-alpha.13-dev" },
+      { userAgent: "codex/0.171.0-alpha.13.1" },
+      { userAgent: "codex/v0.171.0-alpha.13" },
+      { userAgent: "codex/0.171.0-alpha.1" },
+      { userAgent: "codex/0.172.0" },
+      { userAgent: `codex/${version} ${"x".repeat(512)}` },
+      { userAgent: `codex/${version}\n` },
     ]) {
-      expect(readInitializeResult({ ...valid, ...change }, expected)).toBe(
-        undefined,
-      );
+      expect(
+        readInitializeResult({ ...valid, ...change }, expected),
+        JSON.stringify(change),
+      ).toBe(undefined);
     }
     const missing: Partial<typeof valid> = { ...valid };
     delete missing.userAgent;
     expect(readInitializeResult(missing, expected)).toBe(undefined);
     expect(readInitializeResult(null, expected)).toBe(undefined);
+    expect(
+      readInitializeResult(valid, { ...expected, version: "0.171.0" }),
+    ).toBe(undefined);
   });
 });
 

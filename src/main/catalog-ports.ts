@@ -64,6 +64,20 @@ export function createClaudeSourceAdapter(
   };
 }
 
+/** Bind the Codex adapter to the app-lifetime Codex client. The core passes
+ * its frozen Codex scope and the read session's stable signal; a window can
+ * neither choose a profile or component nor reach the client otherwise. */
+export function createCodexSourceAdapter(
+  client: CodexCatalogSourceAdapter,
+): CodexCatalogSourceAdapter {
+  return {
+    prepareSource: (project, signal) => client.prepareSource(project, signal),
+    verifyScope: (scope) => client.verifyScope(scope),
+    listCursorPage: (scope, position, limit, signal) =>
+      client.listCursorPage(scope, position, limit, signal),
+  };
+}
+
 export interface CatalogWindow {
   isLive(): boolean;
   /** The existing Claude consent sheet. It never receives a Codex scope. */

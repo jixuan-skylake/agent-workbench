@@ -13,6 +13,7 @@ import {
   validateCloseCatalog,
   validateOpenCatalog,
   validateReadCatalog,
+  type CatalogFailureReason,
   type Source as CatalogSource,
   type SourceState,
 } from "../shared/catalog.js";
@@ -220,6 +221,21 @@ export class WorkbenchBridge {
     this.#captureLocks.add(source);
     for (const { owner, catalog } of this.#windows.values()) {
       catalog.invalidateSource(owner, source, "capture-locked");
+    }
+  }
+
+  /**
+   * Called only by the trusted Codex client (never dispatched over IPC) when
+   * the reader of one read session is lost while idle. Each window's catalog
+   * compares the exact session object, so only the matching current Codex
+   * grant is cleared; Claude and other windows are untouched.
+   */
+  invalidateCodexSession(
+    session: AbortSignal,
+    reason: CatalogFailureReason,
+  ): void {
+    for (const { owner, catalog } of this.#windows.values()) {
+      if (catalog.invalidateCodexSession(owner, session, reason)) return;
     }
   }
 

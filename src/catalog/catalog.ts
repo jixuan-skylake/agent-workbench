@@ -637,6 +637,37 @@ export class Catalog {
       );
   }
 
+  /**
+   * Trusted host only (never IPC): the Codex reader for one read session was
+   * lost while idle (unexpected exit, configWarning, idle or lifetime
+   * timeout). Clear the Codex grant only if that exact session is the current
+   * snapshot's live session, so a late callback from an older session can
+   * never clear a newer grant. A session that already ended normally (its
+   * signal is aborted) is ignored. Returns whether a grant was cleared.
+   */
+  invalidateCodexSession(
+    owner: symbol,
+    session: AbortSignal,
+    reason: CatalogFailureReason,
+  ): boolean {
+    const view = this.#documents.get(owner)?.view;
+    const runtime = view?.sources.get(codex);
+    if (
+      !view ||
+      !runtime?.scope ||
+      session.aborted ||
+      runtime.snapshot?.codex?.session.signal !== session
+    )
+      return false;
+    this.#clear(
+      owner,
+      view,
+      runtime,
+      failedState(catalogFailureReason(reason)),
+    );
+    return true;
+  }
+
   /** Each preparation controller represents one grant attempt. It is checked
    * after every port call and never grants authority from a delayed dialog.
    */

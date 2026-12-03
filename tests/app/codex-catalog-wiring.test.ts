@@ -15,6 +15,7 @@ import type {
 import { WorkbenchBridge } from "../../src/main/bridge.js";
 import {
   MacCatalogPorts,
+  createCodexSourceAdapter,
   type CatalogSourceAdapter,
   type CatalogWindow,
   type CodexCatalogSourceAdapter,
@@ -415,4 +416,77 @@ it("never returns rows from a final page whose abort callback set the capture lo
     expect(last.value.rows).toEqual([]);
     expect(last.value.continuation).toBe(null);
   }
+});
+
+it("forwards an exact lost Codex session to the matching window only (P2)", async () => {
+  codexList.mockResolvedValue({ ok: true, value: codexPage("vendor-next") });
+  const b = start({ codex: true, confirmCodex: async () => "approved" });
+  const { codex, claude } = await open(b);
+  value(await b.invoke("grantCatalogSource", event(win), codex));
+  value(await b.invoke("grantCatalogSource", event(win), claude));
+  value(
+    await b.invoke("readCatalog", event(win), { ...codex, mode: "refresh" }),
+  );
+  const session = codexList.mock.calls[0]![3];
+  b.invalidateCodexSession(new AbortController().signal, "source-error");
+  expect(session.aborted).toBe(false);
+  b.invalidateCodexSession(session, "source-error");
+  expect(session.aborted).toBe(true);
+  expect(
+    (await b.invoke("readCatalog", event(win), { ...codex, mode: "refresh" }))
+      .ok,
+  ).toBe(false);
+  expect(
+    value(
+      await b.invoke("readCatalog", event(win), { ...claude, mode: "refresh" }),
+    ).state.status,
+  ).toBe("partial");
+});
+
+it("binds the Codex adapter to the trusted client methods only (P2)", async () => {
+  const calls: string[] = [];
+  const client = {
+    prepareSource: async () => {
+      calls.push("prepare");
+      return {
+        ok: true as const,
+        value: { available: false as const, reason: "not-integrated" as const },
+      };
+    },
+    verifyScope: async () => {
+      calls.push("verify");
+      return null;
+    },
+    listCursorPage: async () => {
+      calls.push("list");
+      return { ok: true as const, value: codexPage(null) };
+    },
+  };
+  const adapter = createCodexSourceAdapter(client);
+  const signal = new AbortController().signal;
+  await adapter.prepareSource(
+    {
+      projectId,
+      directoryIdentity: {
+        selectedPath: root,
+        canonicalPath: root,
+        device: "1",
+        inode: "2",
+      },
+    },
+    signal,
+  );
+  await adapter.verifyScope({} as CodexBoundScope);
+  await adapter.listCursorPage(
+    {} as CodexBoundScope,
+    { lane: "active", cursor: null },
+    1,
+    signal,
+  );
+  expect(calls).toEqual(["prepare", "verify", "list"]);
+  expect(Object.keys(adapter).sort()).toEqual([
+    "listCursorPage",
+    "prepareSource",
+    "verifyScope",
+  ]);
 });

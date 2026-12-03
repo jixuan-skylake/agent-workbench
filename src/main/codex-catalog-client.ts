@@ -1,0 +1,966 @@
+/**
+ * Main-process Codex catalog client (design V3 §2/§5/§7, decisions V1/V1.1).
+ *
+ * Responsibility: own the single Codex read helper of the application. For a
+ * Codex read session it verifies the pinned component and the default
+ * profile from metadata, runs one short-lived strict startup-config check,
+ * then starts one stdio app-server, speaks only the P1 protocol frames, and
+ * stops the process through an exit barrier. It returns projected pages to
+ * the catalog through the Codex source adapter and never exposes raw frames.
+ *
+ * Why main parses directly: main already owns the ChildProcess and its exit
+ * event, which is the only proof that the helper is gone. Raw lines are
+ * bounded (1 MiB per line, 64 frames and 32 other notifications per request,
+ * 1 MiB of stderr in total, which is counted and discarded), parsed by the
+ * pure P1 classifier and projector, and released immediately. Nothing raw is
+ * logged, stored or sent over IPC; configWarning params, error messages,
+ * previews, names, paths and turns are never read.
+ *
+ * Lifecycle and boundaries:
+ * - Production default is closed (`enabled` false): prepareSource reports
+ *   not-integrated and nothing is inspected or started. Enabling is a later,
+ *   separately approved step; tests enable it with synthetic fakes only.
+ * - At most one owned process at a time (startup check or server). Pages of
+ *   one read session (the catalog's stable session AbortSignal) reuse one
+ *   server; any other session is refused while a healthy reader exists and is
+ *   admitted only after the previous process actually exits and the new scope
+ *   is re-verified. A vendor cursor never crosses servers: once a session's
+ *   server is gone, that session can only fail.
+ * - The session signal aborting is an expected stop (refresh, revoke, lock,
+ *   close, navigation, or the catalog ending the walk) and is never reported
+ *   as a failure. A reader lost while idle (unexpected exit, configWarning,
+ *   idle or lifetime timeout, protocol violation) is reported once to the
+ *   session-lost listener with that exact session, so a late event can only
+ *   clear the grant that owns it.
+ * - Exit barrier: seal publication, end stdin, wait 3 s for `exit`, then
+ *   ChildProcess.kill("SIGTERM") and 3 s, then kill("SIGKILL") and 2 s. Only
+ *   the exit event releases admission; an `error`, closed pipes or kill()
+ *   returning true are not exits. Without an exit the handle keeps admission
+ *   closed for the app lifetime; close() may wait on the same handle again.
+ *   Signals go only through the owned handle, never by PID, and never to any
+ *   other Codex process.
+ * - Before every launch and after every page the component, profile and
+ *   existing state file identities are re-checked; a difference stops
+ *   publication and the helper (scope-unverified / endpoint-unavailable).
+ * - The private cwd and TMPDIR are fresh 0700 directories under the trusted
+ *   work root, outside the profile; they are removed only while still empty.
+ */
+import { spawn as nodeSpawn } from "node:child_process";
+import { mkdtemp, rmdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type {
+  CodexBoundScope,
+  CodexScopedPage,
+  ProjectScope,
+  SourceInstance,
+  SourcePreparation,
+} from "../catalog/catalog.js";
+import {
+  CODEX_COMPONENT,
+  CodexComponentGate,
+  createCodexSystem,
+  type CodexComponent,
+  type CodexComponentIdentity,
+  type CodexSystem,
+} from "../catalog/codex-binary.js";
+import {
+  MAX_CODEX_FRAMES_PER_REQUEST,
+  MAX_CODEX_LINE_BYTES,
+  MAX_CODEX_NOTIFICATIONS_PER_REQUEST,
+  buildInitializeFrame,
+  buildInitializedFrame,
+  buildThreadListFrame,
+  classifyInboundLine,
+  codexStopReason,
+  isExactAbsoluteDirectory,
+  projectThreadList,
+  readInitializeResult,
+  type CodexPosition,
+} from "../catalog/codex-protocol.js";
+import {
+  MAX_STARTUP_CONFIG_BYTES,
+  codexHelperEnv,
+  codexPreflightArgv,
+  codexServerArgv,
+  hasForbiddenParentEnv,
+  projectStartupConfig,
+} from "../catalog/codex-startup.js";
+import type { CatalogFailureReason, R } from "../shared/catalog.js";
+import type { Result } from "../shared/contracts.js";
+
+/** Total stderr allowed per owned process; contents are never kept. */
+const maxStderrBytes = 1024 * 1024;
+
+/** The subset of ChildProcess this client relies on. */
+export interface CodexChild {
+  readonly pid?: number;
+  readonly stdin: {
+    write(chunk: string): unknown;
+    end(): unknown;
+    on(event: "error", listener: (error: unknown) => void): unknown;
+  } | null;
+  readonly stdout: {
+    on(event: "data", listener: (chunk: Buffer) => void): unknown;
+  } | null;
+  readonly stderr: {
+    on(event: "data", listener: (chunk: Buffer) => void): unknown;
+  } | null;
+  on(
+    event: "exit",
+    listener: (code: number | null, signal: string | null) => void,
+  ): unknown;
+  on(event: "error", listener: (error: unknown) => void): unknown;
+  kill(signal: "SIGTERM" | "SIGKILL"): boolean;
+}
+
+export type CodexSpawn = (
+  file: string,
+  args: readonly string[],
+  options: { cwd: string; env: Record<string, string> },
+) => CodexChild;
+
+/** Milliseconds. Defaults are the V3 §7 values; tests may shorten them. */
+export interface CodexTimeouts {
+  /** Startup-config check until exit (not specified by V3; same as initialize). */
+  preflight: number;
+  /** Server spawn until the initialize response. */
+  initialize: number;
+  page: number;
+  idle: number;
+  lifetime: number;
+  eof: number;
+  term: number;
+  kill: number;
+}
+
+export const CODEX_TIMEOUTS: Readonly<CodexTimeouts> = Object.freeze({
+  preflight: 20_000,
+  initialize: 20_000,
+  page: 10_000,
+  idle: 60_000,
+  lifetime: 300_000,
+  eof: 3_000,
+  term: 3_000,
+  kill: 2_000,
+});
+
+export interface CodexClientOptions {
+  /** Real-profile reads are off unless a trusted caller enables them. */
+  enabled?: boolean;
+  /** Workbench version for clientInfo (package.json). */
+  clientVersion: string;
+  /** App-private 0700 directory, owned by the current user. */
+  workRoot: string;
+  home?: () => string;
+  /** Parent environment: only key presence is ever checked. */
+  environment?: object;
+  system?: CodexSystem;
+  component?: CodexComponent;
+  spawn?: CodexSpawn;
+  timeouts?: Partial<CodexTimeouts>;
+}
+
+export type CodexSessionLostListener = (
+  session: AbortSignal,
+  reason: CatalogFailureReason,
+) => void;
+
+function failure(reason: CatalogFailureReason): Result<never> {
+  return {
+    ok: false,
+    error: {
+      code: "SERVICE_UNAVAILABLE",
+      message: "无法读取 Codex 会话目录。",
+      reason,
+    },
+  };
+}
+
+function timer(ms: number, callback: () => void): NodeJS.Timeout {
+  const handle = setTimeout(callback, ms);
+  handle.unref?.();
+  return handle;
+}
+
+/**
+ * One owned OS process and its exit barrier. `exited` becomes true only on
+ * the child's exit event (or a spawn error before any process existed).
+ */
+class OwnedProcess {
+  #exit?: { code: number | null; signal: string | null };
+  readonly #waiters = new Set<() => void>();
+  #barrier?: Promise<boolean>;
+  #stopping = false;
+  #unconfirmed = false;
+
+  constructor(
+    readonly child: CodexChild,
+    private readonly timeouts: CodexTimeouts,
+    private readonly onExit: () => void,
+  ) {
+    child.on("exit", (code, signal) => this.#exited({ code, signal }));
+    // A spawn failure has no process: nothing can still be running.
+    child.on("error", () => {
+      if (child.pid === undefined) this.#exited({ code: null, signal: null });
+    });
+    // EPIPE after the process ended; the exit event decides everything.
+    child.stdin?.on("error", () => {});
+  }
+
+  get exited(): boolean {
+    return this.#exit !== undefined;
+  }
+
+  get stopping(): boolean {
+    return this.#stopping;
+  }
+
+  /** A full barrier ended without an exit event: admission stays closed. */
+  get unconfirmed(): boolean {
+    return this.#unconfirmed && !this.#exit;
+  }
+
+  get exitCode(): { code: number | null; signal: string | null } | undefined {
+    return this.#exit;
+  }
+
+  #exited(info: { code: number | null; signal: string | null }): void {
+    if (this.#exit) return;
+    this.#exit = info;
+    for (const waiter of this.#waiters) waiter();
+    this.#waiters.clear();
+    this.onExit();
+  }
+
+  /** Resolve true on exit within ms, false otherwise. */
+  waitExit(ms: number): Promise<boolean> {
+    if (this.#exit) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(handle);
+        resolve(true);
+      };
+      const handle = timer(ms, () => {
+        this.#waiters.delete(done);
+        resolve(false);
+      });
+      this.#waiters.add(done);
+    });
+  }
+
+  /** EOF → SIGTERM → SIGKILL on this handle only. True only after exit. */
+  stop(): Promise<boolean> {
+    this.#stopping = true;
+    if (this.#exit) return Promise.resolve(true);
+    if (this.#barrier) return this.#barrier;
+    const barrier = (async () => {
+      try {
+        this.child.stdin?.end();
+      } catch {
+        // A destroyed stdin still leaves the escalation below.
+      }
+      if (await this.waitExit(this.timeouts.eof)) return true;
+      this.#signal("SIGTERM");
+      if (await this.waitExit(this.timeouts.term)) return true;
+      this.#signal("SIGKILL");
+      return this.waitExit(this.timeouts.kill);
+    })();
+    this.#barrier = barrier;
+    void barrier.then((exited) => {
+      // Allow a later retry() on the same handle after an unconfirmed exit.
+      if (!exited && this.#barrier === barrier) {
+        this.#unconfirmed = true;
+        this.#barrier = undefined;
+      }
+    });
+    return barrier;
+  }
+
+  /** Close/Quit: keep checking the same handle; never start a replacement. */
+  async retry(): Promise<boolean> {
+    if (this.#exit) return true;
+    if (this.#barrier) return this.#barrier;
+    this.#stopping = true;
+    this.#signal("SIGKILL");
+    return this.waitExit(this.timeouts.kill);
+  }
+
+  #signal(signal: "SIGTERM" | "SIGKILL"): void {
+    try {
+      this.child.kill(signal);
+    } catch {
+      // kill() may throw on a dead handle; only the exit event is trusted.
+    }
+  }
+}
+
+type Outcome =
+  { ok: true; result: unknown } | { ok: false; reason: CatalogFailureReason };
+
+interface LaunchRecord {
+  identity: CodexComponentIdentity;
+  profile: SourceInstance;
+  state: { dev: bigint; ino: bigint };
+}
+
+/**
+ * One running app-server bound to one read session and scope. All inbound
+ * data is dropped once the helper is sealed (state "stopping").
+ */
+class CodexHelper {
+  state: "starting" | "ready" | "stopping" = "starting";
+  #inflight?: {
+    id: number;
+    frames: number;
+    notices: number;
+    timeout: NodeJS.Timeout;
+    resolve(outcome: Outcome): void;
+  };
+  #idleNotices = 0;
+  #nextId = 1;
+  #stderrBytes = 0;
+  #pending: Buffer[] = [];
+  #pendingBytes = 0;
+  #idle?: NodeJS.Timeout;
+  readonly #lifetime: NodeJS.Timeout;
+  readonly #decoder = new TextDecoder("utf-8", { fatal: true });
+
+  constructor(
+    readonly owned: OwnedProcess,
+    readonly session: AbortSignal,
+    readonly scope: CodexBoundScope,
+    readonly launch: LaunchRecord,
+    private readonly timeouts: CodexTimeouts,
+    private readonly lost: (reason: CatalogFailureReason) => void,
+  ) {
+    owned.child.stdout?.on("data", (chunk) => this.#stdout(chunk));
+    owned.child.stderr?.on("data", (chunk) => {
+      this.#stderrBytes += chunk.length;
+      if (this.#stderrBytes > maxStderrBytes) this.fail("invalid-response");
+    });
+    this.#lifetime = timer(timeouts.lifetime, () => this.fail("timeout"));
+  }
+
+  nextId(): number {
+    return this.#nextId++;
+  }
+
+  /** The process ended without being asked to. */
+  exitedUnexpectedly(): void {
+    this.fail("transport-lost");
+  }
+
+  /** Mark the helper ready after initialize and start the idle clock. */
+  ready(): void {
+    if (this.state !== "starting") return;
+    this.state = "ready";
+    this.#armIdle();
+  }
+
+  /** Write one frame and wait for the response with this id. */
+  request(frame: string, id: number, ms: number): Promise<Outcome> {
+    const allowed =
+      this.state === "ready" || (this.state === "starting" && id === 0);
+    if (!allowed)
+      return Promise.resolve({ ok: false, reason: "transport-lost" });
+    if (this.#inflight)
+      return Promise.resolve({ ok: false, reason: "source-error" });
+    clearTimeout(this.#idle);
+    return new Promise((resolve) => {
+      this.#inflight = {
+        id,
+        frames: 0,
+        notices: 0,
+        timeout: timer(ms, () => this.fail("timeout")),
+        resolve,
+      };
+      this.#idleNotices = 0;
+      try {
+        this.owned.child.stdin?.write(frame);
+      } catch {
+        this.fail("transport-lost");
+      }
+    });
+  }
+
+  /** A notification-only frame (initialized). */
+  notify(frame: string): void {
+    try {
+      this.owned.child.stdin?.write(frame);
+    } catch {
+      this.fail("transport-lost");
+    }
+  }
+
+  /** Failure detected by the helper itself. Idle failures are reported. */
+  fail(reason: CatalogFailureReason): void {
+    this.terminate(reason, true);
+  }
+
+  /**
+   * Seal publication and stop the process. An in-flight request receives the
+   * failure; otherwise, only for a ready (idle) reader whose session is still
+   * live, the session-lost listener is told once. Idempotent.
+   */
+  terminate(reason: CatalogFailureReason, report: boolean): void {
+    if (this.state === "stopping") return;
+    const wasReady = this.state === "ready";
+    this.state = "stopping";
+    clearTimeout(this.#idle);
+    clearTimeout(this.#lifetime);
+    this.#pending = [];
+    const inflight = this.#inflight;
+    this.#inflight = undefined;
+    if (inflight) {
+      clearTimeout(inflight.timeout);
+      inflight.resolve({ ok: false, reason });
+    } else if (report && wasReady && !this.session.aborted) {
+      this.lost(reason);
+    }
+    void this.owned.stop();
+  }
+
+  #armIdle(): void {
+    clearTimeout(this.#idle);
+    if (this.state === "ready")
+      this.#idle = timer(this.timeouts.idle, () => this.fail("timeout"));
+  }
+
+  #settle(outcome: Outcome): void {
+    const inflight = this.#inflight;
+    if (!inflight) return this.fail("invalid-response");
+    this.#inflight = undefined;
+    clearTimeout(inflight.timeout);
+    this.#armIdle();
+    inflight.resolve(outcome);
+  }
+
+  /** Split stdout into complete UTF-8 lines within the byte budget. */
+  #stdout(chunk: Buffer): void {
+    let start = 0;
+    while (this.state !== "stopping") {
+      const newline = chunk.indexOf(0x0a, start);
+      if (newline < 0) break;
+      const part = chunk.subarray(start, newline);
+      if (this.#pendingBytes + part.length > MAX_CODEX_LINE_BYTES)
+        return this.fail("invalid-response");
+      const bytes = this.#pending.length
+        ? Buffer.concat([...this.#pending, part])
+        : part;
+      this.#pending = [];
+      this.#pendingBytes = 0;
+      let line: string;
+      try {
+        line = this.#decoder.decode(bytes);
+      } catch {
+        return this.fail("invalid-response");
+      }
+      this.#line(line);
+      start = newline + 1;
+    }
+    if (this.state === "stopping" || start >= chunk.length) return;
+    const rest = chunk.subarray(start);
+    this.#pendingBytes += rest.length;
+    if (this.#pendingBytes > MAX_CODEX_LINE_BYTES)
+      return this.fail("invalid-response");
+    this.#pending.push(Buffer.from(rest));
+  }
+
+  #line(line: string): void {
+    const inflight = this.#inflight;
+    if (inflight && ++inflight.frames > MAX_CODEX_FRAMES_PER_REQUEST)
+      return this.fail("invalid-response");
+    const inbound = classifyInboundLine(line, inflight?.id ?? null);
+    switch (inbound.type) {
+      case "violation":
+        return this.fail("invalid-response");
+      case "notification": {
+        // Only the method was read; configWarning params stay untouched.
+        if (inbound.stop) return this.fail(codexStopReason(inbound.stop));
+        const count = inflight ? ++inflight.notices : ++this.#idleNotices;
+        if (count > MAX_CODEX_NOTIFICATIONS_PER_REQUEST)
+          return this.fail("invalid-response");
+        return;
+      }
+      case "response":
+        return this.#settle({ ok: true, result: inbound.result });
+      case "error":
+        return this.#settle({ ok: false, reason: inbound.reason });
+    }
+  }
+}
+
+export class CodexCatalogClient {
+  readonly #enabled: boolean;
+  readonly #clientVersion: string;
+  readonly #workRoot: string;
+  readonly #home: () => string;
+  readonly #environment: object;
+  readonly #system: CodexSystem;
+  readonly #component: CodexComponent;
+  readonly #spawn: CodexSpawn;
+  readonly #timeouts: CodexTimeouts;
+  readonly #gate: CodexComponentGate;
+  /** Sessions that already had a server; they can never start another. */
+  readonly #started = new WeakSet<AbortSignal>();
+  #closed = false;
+  /** Synchronous reservation while one session is being admitted/launched. */
+  #launching?: AbortSignal;
+  #active?: OwnedProcess;
+  #helper?: CodexHelper;
+  #lost?: CodexSessionLostListener;
+
+  constructor(options: CodexClientOptions) {
+    this.#enabled = options.enabled === true;
+    this.#clientVersion = options.clientVersion;
+    this.#workRoot = options.workRoot;
+    this.#home = options.home ?? homedir;
+    this.#environment = options.environment ?? process.env;
+    this.#system = options.system ?? createCodexSystem();
+    this.#component = options.component ?? CODEX_COMPONENT;
+    this.#spawn =
+      options.spawn ??
+      ((file, args, spawnOptions) =>
+        nodeSpawn(file, args, {
+          cwd: spawnOptions.cwd,
+          env: spawnOptions.env,
+          stdio: "pipe",
+          shell: false,
+          detached: false,
+        }));
+    this.#timeouts = { ...CODEX_TIMEOUTS, ...(options.timeouts ?? {}) };
+    this.#gate = new CodexComponentGate(this.#system, this.#component);
+  }
+
+  /** Trusted host wiring (P3): forward lost sessions to the bridge. */
+  setSessionLostListener(listener: CodexSessionLostListener): void {
+    this.#lost = listener;
+  }
+
+  /** Grant preparation: metadata only, never starts a process. */
+  async prepareSource(
+    project: ProjectScope,
+    signal: AbortSignal,
+  ): Promise<Result<SourcePreparation>> {
+    const unavailable = (
+      reason: "not-integrated" | "endpoint-unavailable" | "scope-unverified",
+    ): Result<SourcePreparation> => ({
+      ok: true,
+      value: { available: false, reason },
+    });
+    if (!this.#enabled) return unavailable("not-integrated");
+    if (this.#closed || signal.aborted) return failure("service-unavailable");
+    if (
+      !isExactAbsoluteDirectory(project.directoryIdentity.canonicalPath) ||
+      hasForbiddenParentEnv(this.#environment)
+    )
+      return unavailable("scope-unverified");
+    const verdict = await this.#gate.verify();
+    if (this.#closed || signal.aborted) return failure("service-unavailable");
+    // An unknown old-image guard keeps the real profile closed (V1 residual).
+    if (!verdict.ok || verdict.oldImageGuard !== "clear")
+      return unavailable("endpoint-unavailable");
+    const profile = await this.#profile();
+    const state = profile && (await this.#stateFile(profile.configRoot));
+    if (this.#closed || signal.aborted) return failure("service-unavailable");
+    if (!profile || !state) return unavailable("scope-unverified");
+    return {
+      ok: true,
+      value: {
+        available: true,
+        sourceInstance: profile,
+        codexReader: { kind: "bundled-cli", version: this.#component.version },
+      },
+    };
+  }
+
+  /** Scope check before and after every catalog read: metadata only. */
+  async verifyScope(
+    scope: CodexBoundScope,
+  ): Promise<CatalogFailureReason | null> {
+    if (!this.#enabled) return "not-integrated";
+    if (this.#closed) return "service-unavailable";
+    const inspected = await this.#inspect(scope);
+    return inspected.ok ? null : inspected.reason;
+  }
+
+  /**
+   * One page of the current read session. `session` is the catalog's stable
+   * per-snapshot signal: the same object for every page of one session.
+   */
+  async listCursorPage(
+    scope: CodexBoundScope,
+    position: CodexPosition,
+    limit: number,
+    session: AbortSignal,
+  ): R<CodexScopedPage> {
+    if (!this.#enabled) return failure("not-integrated");
+    if (this.#closed || session.aborted) return failure("service-unavailable");
+    let helper = this.#helper;
+    if (!helper || helper.session !== session) {
+      // A session whose server is gone must not replay its vendor cursor.
+      if (this.#started.has(session)) return failure("transport-lost");
+      // Reserve synchronously so two sessions can never both pass admission.
+      if (this.#launching) return failure("service-unavailable");
+      this.#launching = session;
+      try {
+        if (!(await this.#admit())) return failure("service-unavailable");
+        if (this.#closed || session.aborted || this.#active)
+          return failure("service-unavailable");
+        this.#started.add(session);
+        const launched = await this.#launch(scope, session);
+        if (!launched.ok) return launched;
+        helper = launched.value;
+      } finally {
+        this.#launching = undefined;
+      }
+    } else if (helper.state !== "ready") {
+      return failure("transport-lost");
+    } else if (helper.scope !== scope) {
+      return failure("scope-unverified");
+    }
+
+    const cwd = scope.directoryIdentity.canonicalPath;
+    const id = helper.nextId();
+    let frame: string;
+    try {
+      frame = buildThreadListFrame({ id, cwd, position, limit });
+    } catch {
+      helper.terminate("source-error", false);
+      return failure("source-error");
+    }
+    const outcome = await helper.request(frame, id, this.#timeouts.page);
+    if (!outcome.ok) {
+      helper.terminate(outcome.reason, false);
+      return failure(outcome.reason);
+    }
+    const page = projectThreadList(outcome.result, { cwd, limit });
+    if (!page) {
+      helper.terminate("invalid-response", false);
+      return failure("invalid-response");
+    }
+    // Publish nothing if the component, profile or index changed meanwhile.
+    if (!(await this.#unchanged(helper.launch))) {
+      helper.terminate("scope-unverified", false);
+      return failure("scope-unverified");
+    }
+    return { ok: true, value: page };
+  }
+
+  /** Quit: close admission permanently and wait for the owned process. */
+  async close(): Promise<{ exitObserved: boolean }> {
+    this.#closed = true;
+    this.#helper?.terminate("service-unavailable", false);
+    const active = this.#active;
+    if (!active || active.exited) return { exitObserved: true };
+    return {
+      exitObserved: await (active.stopping ? active.retry() : active.stop()),
+    };
+  }
+
+  /** Resolve the canonical default profile; never follow an alternative. */
+  async #profile(): Promise<SourceInstance | null> {
+    if (hasForbiddenParentEnv(this.#environment)) return null;
+    const home = this.#home();
+    if (!isExactAbsoluteDirectory(home) || home === "/") return null;
+    const canonicalHome = await this.#system.realpath(home);
+    if (
+      !canonicalHome ||
+      canonicalHome === "/" ||
+      !isExactAbsoluteDirectory(canonicalHome)
+    )
+      return null;
+    const lexical = `${home}/.codex`;
+    const stat = await this.#system.lstat(lexical);
+    if (!stat || stat.kind !== "directory" || stat.uid !== this.#system.uid())
+      return null;
+    const canonical = await this.#system.realpath(lexical);
+    if (canonical !== `${canonicalHome}/.codex`) return null;
+    const again = await this.#system.lstat(canonical);
+    if (
+      !again ||
+      again.kind !== "directory" ||
+      again.dev !== stat.dev ||
+      again.ino !== stat.ino
+    )
+      return null;
+    return {
+      configRoot: canonical,
+      device: String(stat.dev),
+      inode: String(stat.ino),
+    };
+  }
+
+  /** The existing index: a regular file owned by the current user. */
+  async #stateFile(
+    configRoot: string,
+  ): Promise<{ dev: bigint; ino: bigint } | null> {
+    const stat = await this.#system.lstat(`${configRoot}/state_5.sqlite`);
+    return stat && stat.kind === "file" && stat.uid === this.#system.uid()
+      ? { dev: stat.dev, ino: stat.ino }
+      : null;
+  }
+
+  /** Full scope verification from metadata; never starts a process. */
+  async #inspect(
+    scope: CodexBoundScope,
+  ): Promise<
+    | { ok: true; record: LaunchRecord }
+    | { ok: false; reason: CatalogFailureReason }
+  > {
+    if (
+      scope.source !== "codex" ||
+      scope.allowedRead !== "codex-bundled-helper-indexed-thread-list" ||
+      scope.codexReader.kind !== "bundled-cli" ||
+      scope.codexReader.version !== this.#component.version ||
+      !isExactAbsoluteDirectory(scope.directoryIdentity.canonicalPath) ||
+      hasForbiddenParentEnv(this.#environment)
+    )
+      return { ok: false, reason: "scope-unverified" };
+    const verdict = await this.#gate.verify();
+    if (!verdict.ok || verdict.oldImageGuard !== "clear")
+      return { ok: false, reason: "endpoint-unavailable" };
+    const profile = await this.#profile();
+    const expected = scope.sourceInstance;
+    const state = profile && (await this.#stateFile(profile.configRoot));
+    if (
+      !profile ||
+      !state ||
+      profile.configRoot !== expected.configRoot ||
+      profile.device !== expected.device ||
+      profile.inode !== expected.inode
+    )
+      return { ok: false, reason: "scope-unverified" };
+    return { ok: true, record: { identity: verdict.identity, profile, state } };
+  }
+
+  /** Metadata-only recheck against the identities recorded at launch. */
+  async #unchanged(record: LaunchRecord): Promise<boolean> {
+    if (!(await this.#gate.unchanged(record.identity))) return false;
+    const profile = await this.#profile();
+    const state = profile && (await this.#stateFile(profile.configRoot));
+    return (
+      !!profile &&
+      !!state &&
+      profile.configRoot === record.profile.configRoot &&
+      profile.device === record.profile.device &&
+      profile.inode === record.profile.inode &&
+      state.dev === record.state.dev &&
+      state.ino === record.state.ino
+    );
+  }
+
+  /**
+   * Admission for a new session. A healthy process of another session is
+   * never killed; a stopping one is awaited through its own barrier; a handle
+   * that never reported exit keeps admission closed.
+   */
+  async #admit(): Promise<boolean> {
+    const active = this.#active;
+    if (!active || active.exited) return true;
+    if (active.unconfirmed || !active.stopping) return false;
+    const exited = await active.stop();
+    return exited && (!this.#active || this.#active.exited);
+  }
+
+  /** Fresh private cwd and TMPDIR, neither inside nor containing the profile. */
+  async #directories(
+    codexHome: string,
+  ): Promise<{ cwd: string; tmp: string } | null> {
+    const root = await this.#system.lstat(this.#workRoot);
+    const canonicalRoot = await this.#system.realpath(this.#workRoot);
+    if (
+      !root ||
+      root.kind !== "directory" ||
+      root.uid !== this.#system.uid() ||
+      (root.mode & 0o077) !== 0 ||
+      !canonicalRoot ||
+      !isExactAbsoluteDirectory(canonicalRoot)
+    )
+      return null;
+    const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}/`);
+    if (
+      overlaps(canonicalRoot, codexHome) ||
+      overlaps(codexHome, canonicalRoot)
+    )
+      return null;
+    try {
+      const cwd = await mkdtemp(join(canonicalRoot, "codex-cwd-"));
+      const tmp = await mkdtemp(join(canonicalRoot, "codex-tmp-"));
+      return { cwd, tmp };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Remove the private directories only while they are still empty. */
+  #cleanup(dirs: { cwd: string; tmp: string }): void {
+    void rmdir(dirs.cwd).catch(() => {});
+    void rmdir(dirs.tmp).catch(() => {});
+  }
+
+  #own(
+    args: string[],
+    dirs: { cwd: string; tmp: string },
+    env: Record<string, string>,
+    onExit: () => void,
+  ): OwnedProcess | null {
+    let child: CodexChild;
+    try {
+      child = this.#spawn(this.#component.executable, args, {
+        cwd: dirs.cwd,
+        env,
+      });
+    } catch {
+      return null;
+    }
+    const owned: OwnedProcess = new OwnedProcess(child, this.#timeouts, () => {
+      if (this.#active === owned) this.#active = undefined;
+      onExit();
+    });
+    this.#active = owned;
+    return owned;
+  }
+
+  /** Startup-config check, then server and initialize, strictly in order. */
+  async #launch(
+    scope: CodexBoundScope,
+    session: AbortSignal,
+  ): Promise<Result<CodexHelper>> {
+    const inspected = await this.#inspect(scope);
+    if (!inspected.ok) return failure(inspected.reason);
+    if (this.#closed || session.aborted) return failure("service-unavailable");
+    const record = inspected.record;
+    const codexHome = record.profile.configRoot;
+    const dirs = await this.#directories(codexHome);
+    if (!dirs) return failure("scope-unverified");
+    const env = codexHelperEnv({
+      home: dirname(codexHome),
+      codexHome,
+      tmpdir: dirs.tmp,
+    });
+
+    // 1. Strict startup-config check (its own process, its own exit).
+    const stdout: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const preflight = this.#own(
+      codexPreflightArgv(codexHome),
+      dirs,
+      env,
+      () => {},
+    );
+    if (!preflight) {
+      this.#cleanup(dirs);
+      return failure("endpoint-unavailable");
+    }
+    preflight.child.stdout?.on("data", (chunk) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes <= MAX_STARTUP_CONFIG_BYTES)
+        stdout.push(Buffer.from(chunk));
+      else void preflight.stop();
+    });
+    preflight.child.stderr?.on("data", (chunk) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > maxStderrBytes) void preflight.stop();
+    });
+    const abortPreflight = () => void preflight.stop();
+    session.addEventListener("abort", abortPreflight, { once: true });
+    const finished = await preflight.waitExit(this.#timeouts.preflight);
+    const stopped = finished || (await preflight.stop());
+    session.removeEventListener("abort", abortPreflight);
+    // Without an exit event the handle keeps admission closed (unconfirmed).
+    if (!stopped) return failure("scope-unverified");
+    const exit = preflight.exitCode;
+    const projection =
+      finished &&
+      exit?.code === 0 &&
+      exit.signal === null &&
+      stdoutBytes <= MAX_STARTUP_CONFIG_BYTES &&
+      stderrBytes <= maxStderrBytes
+        ? projectStartupConfig(Buffer.concat(stdout), {
+            version: this.#component.version,
+            sqliteHome: codexHome,
+          })
+        : ({ ok: false } as const);
+    if (this.#closed || session.aborted) {
+      this.#cleanup(dirs);
+      return failure("service-unavailable");
+    }
+    if (!projection.ok) {
+      this.#cleanup(dirs);
+      return failure("scope-unverified");
+    }
+
+    // 2. Identities again between the two processes.
+    if (!(await this.#unchanged(record)) || this.#active) {
+      this.#cleanup(dirs);
+      return failure(this.#active ? "service-unavailable" : "scope-unverified");
+    }
+    if (this.#closed || session.aborted) {
+      this.#cleanup(dirs);
+      return failure("service-unavailable");
+    }
+
+    // 3. The stdio server for this session. The exit and abort callbacks are
+    // created before the helper exists, so they read it through a box.
+    const box: { helper?: CodexHelper } = {};
+    const onAbort = () => box.helper?.terminate("service-unavailable", false);
+    const server = this.#own(codexServerArgv(codexHome), dirs, env, () => {
+      session.removeEventListener("abort", onAbort);
+      const current = box.helper;
+      if (current && current.state !== "stopping") current.exitedUnexpectedly();
+      if (current && this.#helper === current) this.#helper = undefined;
+      this.#cleanup(dirs);
+    });
+    if (!server) {
+      this.#cleanup(dirs);
+      return failure("endpoint-unavailable");
+    }
+    const helper = new CodexHelper(
+      server,
+      session,
+      scope,
+      record,
+      this.#timeouts,
+      (reason) => {
+        try {
+          this.#lost?.(session, reason);
+        } catch {
+          // The listener belongs to the host; a throw cannot break the barrier.
+        }
+      },
+    );
+    box.helper = helper;
+    this.#helper = helper;
+    session.addEventListener("abort", onAbort, { once: true });
+    if (server.exited) helper.exitedUnexpectedly();
+
+    const initialized = await helper.request(
+      buildInitializeFrame(this.#clientVersion),
+      0,
+      this.#timeouts.initialize,
+    );
+    if (!initialized.ok) {
+      helper.terminate(initialized.reason, false);
+      return failure(initialized.reason);
+    }
+    if (
+      !readInitializeResult(initialized.result, {
+        codexHome,
+        version: this.#component.version,
+      })
+    ) {
+      helper.terminate("endpoint-unavailable", false);
+      return failure("endpoint-unavailable");
+    }
+    if (this.#closed || session.aborted || helper.state !== "starting") {
+      helper.terminate("service-unavailable", false);
+      return failure("service-unavailable");
+    }
+    helper.notify(buildInitializedFrame());
+    helper.ready();
+    return { ok: true, value: helper };
+  }
+}

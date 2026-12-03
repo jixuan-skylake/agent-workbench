@@ -448,19 +448,45 @@ export function classifyInboundLine(
   return classifyInboundMessage(parsed, inFlightId);
 }
 
+/** Escape a literal for a Unicode-mode regular expression. Only syntax
+ * characters are escaped: in "u" mode an escaped "-" outside a class throws. */
+function escapeRegExp(text: string): string {
+  return text.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
+}
+
+/**
+ * True if the user agent contains the exact version as a standalone token:
+ * no letter, digit, underscore, dot or dash directly before or after it. This
+ * is the rule the isolated G1 run applied to the pinned binary's reply
+ * (Unicode-aware like its Python \w), so "0.171.0-alpha.130" or
+ * "0.171.0-alpha.13-dev" never pass for "0.171.0-alpha.13".
+ */
+function hasVersionToken(userAgent: string, version: string): boolean {
+  const word = "[\\p{L}\\p{N}_.-]";
+  return new RegExp(
+    `(?<!${word})${escapeRegExp(version)}(?!${word})`,
+    "u",
+  ).test(userAgent);
+}
+
 /**
  * Cross-check the peer's self-reported initialize reply. This is not identity
- * proof (the version gate is); it only rejects a peer that reports another
- * home or platform. codexHome must equal the expected string exactly. The
- * user-agent format is not frozen until the isolated probe, so only its type
- * and bounds are checked here.
+ * proof (the component gate is); it only rejects a peer that reports another
+ * home, platform or version. codexHome must equal the expected string
+ * exactly; the user agent must be a bounded string without control characters
+ * that carries the exact version token. Only the home is returned: the full
+ * user agent is checked in place and never kept or logged.
  */
 export function readInitializeResult(
   result: unknown,
-  expected: { codexHome: string },
-): { codexHome: string; userAgent: string } | undefined {
+  expected: { codexHome: string; version: string },
+): { codexHome: string } | undefined {
   try {
-    if (!isPlainObject(result) || !isExactAbsoluteDirectory(expected.codexHome))
+    if (
+      !isPlainObject(result) ||
+      !isExactAbsoluteDirectory(expected.codexHome) ||
+      expected.version.length < 1
+    )
       return;
     const codexHome = valueOf(result, "codexHome");
     const userAgent = valueOf(result, "userAgent");
@@ -471,10 +497,11 @@ export function readInitializeResult(
       typeof userAgent !== "string" ||
       userAgent.length < 1 ||
       userAgent.length > 512 ||
-      hasControl(userAgent)
+      hasControl(userAgent) ||
+      !hasVersionToken(userAgent, expected.version)
     )
       return;
-    return { codexHome, userAgent };
+    return { codexHome };
   } catch {
     return;
   }
