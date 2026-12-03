@@ -90,6 +90,10 @@ jobs:
       - name: Verify the Mac directory with isolated synthetic roots
         if: runner.os == 'macOS'
         run: npm run test:catalog:mac
+      # Use only the isolated synthetic default entry point, without --real.
+      - name: Exercise the Codex catalog UI with isolated synthetic roots
+        if: runner.os == 'macOS'
+        run: node tests/ui/codex-catalog.spec.ts
       - name: Interrupt the owned coordinator and verify read-only recovery
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.native-smoke.outcome == 'success' }}
         run: npm run test:recovery
