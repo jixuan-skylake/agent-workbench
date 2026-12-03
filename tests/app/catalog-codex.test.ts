@@ -87,22 +87,26 @@ type CursorCall = {
   scope: CodexBoundScope;
   position: CodexPosition;
   limit: number;
+  signal: AbortSignal;
+  index: number;
 };
+type ScriptedPage =
+  | Result<CodexScopedPage>
+  | ((call: CursorCall) => Promise<Result<CodexScopedPage>>);
 
 function fixture(
-  pages: Array<
-    Result<CodexScopedPage> | (() => Promise<Result<CodexScopedPage>>)
-  >,
+  pages: ScriptedPage[] | ((call: CursorCall) => ScriptedPage),
   overrides: Partial<CatalogPorts> = {},
   pageSize: 1 | 25 = 25,
 ) {
   const owner = Symbol("document");
   const cursorCalls: CursorCall[] = [];
   const offsetCalls: string[] = [];
+  const offsetSignals: AbortSignal[] = [];
   const confirmed: unknown[] = [];
   const prepared: string[] = [];
   const notices: CatalogInvalidation[] = [];
-  const queue = [...pages];
+  const queue = typeof pages === "function" ? [] : [...pages];
   const catalog = new Catalog(
     {
       describeProject: async (projectId) =>
@@ -116,19 +120,27 @@ function fixture(
         return "approved";
       },
       verifyScope: async () => null,
-      listPage: async (scope) => {
+      listPage: async (scope, _offset, _limit, signal) => {
         offsetCalls.push(scope.source);
+        offsetSignals.push(signal);
         return ok({
           rawCount: 1,
           excluded: 0,
           rows: [{ uuid: id(900), updatedAt: null, archived: "unknown" }],
         });
       },
-      listCursorPage: async (scope, position, limit) => {
-        cursorCalls.push({ scope, position, limit });
-        const next = queue.shift();
+      listCursorPage: async (scope, position, limit, signal) => {
+        const call = {
+          scope,
+          position,
+          limit,
+          signal,
+          index: cursorCalls.length + 1,
+        };
+        cursorCalls.push(call);
+        const next = typeof pages === "function" ? pages(call) : queue.shift();
         if (!next) return ok(cursorPage([], null));
-        return typeof next === "function" ? next() : next;
+        return typeof next === "function" ? next(call) : next;
       },
       invalidate: (_owner, notice) => notices.push(notice),
       ...overrides,
@@ -163,6 +175,7 @@ function fixture(
     catalog,
     cursorCalls,
     offsetCalls,
+    offsetSignals,
     confirmed,
     prepared,
     notices,
@@ -240,6 +253,24 @@ describe("shared Codex row DTO", () => {
       ).toBe(false);
     expect(validateCatalogRow(claudeRow, "codex").ok).toBe(false);
     expect(validateCatalogRow(codexRow, "kimi-work").ok).toBe(false);
+  });
+
+  it("rejects a parent key that is the row key in another letter case (R1-5)", () => {
+    for (const [rowKey, parentKey] of [
+      [codexRow.key, codexRow.key.toUpperCase()],
+      [codexRow.key.toUpperCase(), codexRow.key],
+    ]) {
+      expect(
+        validateCatalogRow({ ...codexRow, key: rowKey, parentKey }, "codex").ok,
+      ).toBe(false);
+    }
+    // A different key in upper case is still a syntactically valid parent.
+    expect(
+      validateCatalogRow(
+        { ...codexRow, parentKey: codexRow.parentKey.toUpperCase() },
+        "codex",
+      ).ok,
+    ).toBe(true);
   });
 });
 
@@ -569,5 +600,291 @@ describe("source isolation", () => {
     expect(f.cursorCalls.every((call) => call.scope.source === "codex")).toBe(
       true,
     );
+  });
+});
+
+/** Combined budget units as a consumer can observe them from published
+ * pages: scanned raw rows plus parent keys that never became a row key. */
+function budgetTracker() {
+  const rowKeys = new Set<string>();
+  const parentKeys = new Set<string>();
+  return (page: CatalogPage) => {
+    for (const row of codexRows(page)) {
+      rowKeys.add(row.key);
+      if (row.parentKey !== null) parentKeys.add(row.parentKey);
+    }
+    let reserved = 0;
+    for (const parentKey of parentKeys) if (!rowKeys.has(parentKey)) reserved++;
+    return page.coverage.totalScannedRawRows + reserved;
+  };
+}
+
+/** Walk every continuation and assert the shared limit after each page. */
+async function walk(f: ReturnType<typeof fixture>, target: CatalogTarget) {
+  const use = budgetTracker();
+  const pages: CatalogPage[] = [];
+  const uses: number[] = [];
+  let page = value(await f.refresh(target));
+  for (;;) {
+    pages.push(page);
+    uses.push(use(page));
+    expect(uses.at(-1)!, `page ${pages.length}`).toBeLessThanOrEqual(2000);
+    if (page.continuation === null) break;
+    page = value(await f.next(target, page));
+  }
+  return { pages, uses, last: pages.at(-1)! };
+}
+
+/** Source-review shape: 24 children first, then full pages, each child with a
+ * distinct unloaded parent. Reaches 1998 units after 40 pages. */
+function reviewFill(
+  call: CursorCall,
+  rows = call.index === 1 ? 24 : call.limit,
+) {
+  const start = call.index === 1 ? 0 : 24 + (call.index - 2) * 25;
+  return ok(
+    cursorPage(
+      Array.from({ length: rows }, (_, offset) => {
+        const n = start + offset + 1;
+        return child(id(n), id(100_000 + n));
+      }),
+      `fill-${call.index}`,
+    ),
+  );
+}
+
+describe("Codex read session lifecycle (R1-1)", () => {
+  const actions = [
+    "revoke",
+    "capture-lock",
+    "navigate",
+    "close",
+    "drop-owner",
+    "refresh",
+  ] as const;
+
+  for (const action of actions) {
+    it(`ends the idle read session on ${action}`, async () => {
+      const f = fixture([
+        ok(cursorPage([session(id(1))], "a1")),
+        ok(cursorPage([session(id(2))], "b1")),
+      ]);
+      const { codex } = await f.grant();
+      const first = value(await f.refresh(codex));
+      expect(first.continuation).toEqual(expect.any(String));
+      const [call] = f.cursorCalls;
+      expect(call!.signal.aborted).toBe(false);
+
+      if (action === "revoke") value(await f.catalog.revoke(f.owner, codex));
+      if (action === "capture-lock")
+        f.catalog.invalidateSource(f.owner, "codex", "capture-locked");
+      if (action === "navigate")
+        value(await f.catalog.open(f.owner, 1, projectA));
+      if (action === "close") value(await f.catalog.close(f.owner, 1));
+      if (action === "drop-owner") f.catalog.dropOwner(f.owner);
+      if (action === "refresh") {
+        value(await f.refresh(codex));
+        const second = f.cursorCalls[1]!;
+        expect(second.signal).not.toBe(call!.signal);
+        expect(second.signal.aborted).toBe(false);
+        expect(second.position).toEqual({ lane: "active", cursor: null });
+      }
+      expect(call!.signal.aborted).toBe(true);
+    });
+  }
+
+  it("shares one session signal across a snapshot and ends it with the walk", async () => {
+    const f = fixture([
+      ok(cursorPage([session(id(1))], "a1")),
+      ok(cursorPage([session(id(2))], null)),
+      ok(cursorPage([session(id(3))], null)),
+    ]);
+    const { codex } = await f.grant();
+    let page = value(await f.refresh(codex));
+    page = value(await f.next(codex, page));
+    const [first, second] = f.cursorCalls;
+    expect(second!.signal).toBe(first!.signal);
+    expect(first!.signal.aborted).toBe(false);
+    page = value(await f.next(codex, page));
+    expect(page.continuation).toBe(null);
+    expect(f.cursorCalls[2]!.signal).toBe(first!.signal);
+    expect(first!.signal.aborted).toBe(true);
+  });
+
+  it("ends the session when a page fails", async () => {
+    const f = fixture([
+      {
+        ok: false,
+        error: { code: "SERVICE_UNAVAILABLE", message: "x", reason: "timeout" },
+      },
+    ]);
+    const { codex } = await f.grant();
+    expect(value(await f.refresh(codex)).state.reason).toBe("timeout");
+    expect(f.cursorCalls[0]!.signal.aborted).toBe(true);
+  });
+
+  it("never carries an old vendor cursor into the next session", async () => {
+    const f = fixture([
+      ok(cursorPage([session(id(1))], "old-cursor")),
+      ok(cursorPage([session(id(2))], "new-cursor")),
+      ok(cursorPage([session(id(3))], null)),
+    ]);
+    const { codex } = await f.grant();
+    const stale = value(await f.refresh(codex));
+    const fresh = value(await f.refresh(codex));
+    expect((await f.next(codex, stale)).ok).toBe(false);
+    value(await f.next(codex, fresh));
+    const [oldCall, newFirst, newNext] = f.cursorCalls;
+    expect(f.cursorCalls).toHaveLength(3);
+    expect(oldCall!.signal.aborted).toBe(true);
+    expect(newFirst!.position).toEqual({ lane: "active", cursor: null });
+    expect(newNext!.position).toEqual({ lane: "active", cursor: "new-cursor" });
+    expect(newNext!.signal).toBe(newFirst!.signal);
+    expect(f.cursorCalls.some((c) => c.position.cursor === "old-cursor")).toBe(
+      false,
+    );
+  });
+
+  it("leaves the Claude per-page signal untouched by Codex lifecycle events", async () => {
+    const f = fixture([ok(cursorPage([session(id(1))], "a1"))], {}, 1);
+    const { codex, claude } = await f.grant();
+    expect(value(await f.catalog.grant(f.owner, claude)).granted).toBe(true);
+    const claudeFirst = value(await f.refresh(claude));
+    value(await f.refresh(codex));
+    value(await f.catalog.revoke(f.owner, codex));
+    expect(f.offsetSignals[0]!.aborted).toBe(false);
+    value(await f.next(claude, claudeFirst));
+    expect(f.offsetSignals[1]).not.toBe(f.offsetSignals[0]);
+    expect(f.offsetSignals[1]!.aborted).toBe(false);
+  });
+});
+
+describe("Codex combined budget bound (R1-2)", () => {
+  it("bounds the request near the limit instead of publishing 2048 (review counterexample)", async () => {
+    const f = fixture((call) => reviewFill(call));
+    const { codex } = await f.grant();
+    const { uses, last } = await walk(f, codex);
+    expect(f.cursorCalls).toHaveLength(41);
+    expect(uses[39]).toBe(1998);
+    expect(f.cursorCalls[40]!.limit).toBe(1);
+    expect(uses.at(-1)).toBe(2000);
+    expect(last.state).toMatchObject({ status: "partial", reason: "budget" });
+    expect(f.cursorCalls[0]!.signal.aborted).toBe(true);
+  });
+
+  it("does not publish 2001 after 1951 units (QA counterexample)", async () => {
+    let n = 0;
+    const f = fixture((call) => {
+      if (call.index === 1) return ok(cursorPage([session(id(1))], "page-1"));
+      return ok(
+        cursorPage(
+          Array.from({ length: call.limit }, () => {
+            n++;
+            return child(id(10 + n), id(500_000 + n));
+          }),
+          `page-${call.index}`,
+        ),
+      );
+    });
+    const { codex } = await f.grant();
+    const { uses, last } = await walk(f, codex);
+    expect(uses[39]).toBe(1951);
+    expect(f.cursorCalls[40]!.limit).toBe(24);
+    expect(uses.at(-1)).toBe(1999);
+    // One unit left cannot hold a row plus its possible new parent.
+    expect(f.cursorCalls).toHaveLength(41);
+    expect(last).toMatchObject({
+      continuation: null,
+      state: { reason: "budget" },
+    });
+  });
+
+  it("frees a reservation when the reserved parent arrives near the limit", async () => {
+    const f = fixture((call) => {
+      if (call.index <= 40) return reviewFill(call);
+      if (call.index === 41)
+        return ok(cursorPage([session(id(100_001))], "arrive"));
+      return ok(cursorPage([child(id(90_000), id(800_000))], "after"));
+    });
+    const { codex } = await f.grant();
+    const { pages, uses, last } = await walk(f, codex);
+    expect(codexRows(pages[40]!)[0]!.key).toBe(
+      codexRows(pages[0]!)[0]!.parentKey,
+    );
+    expect(uses[40]).toBe(1998);
+    expect(f.cursorCalls[41]!.limit).toBe(1);
+    expect(uses.at(-1)).toBe(2000);
+    expect(f.cursorCalls).toHaveLength(42);
+    expect(last.state.reason).toBe("budget");
+  });
+
+  it("counts excluded and duplicate rows and stops at one remaining unit", async () => {
+    for (const final of [
+      { rawCount: 1, excluded: 1, rows: [], nextCursor: "x" },
+      cursorPage([child(id(1), id(100_001))], "dup"),
+    ]) {
+      const f = fixture((call) =>
+        call.index <= 40 ? reviewFill(call) : ok(final),
+      );
+      const { codex } = await f.grant();
+      const { uses, last } = await walk(f, codex);
+      expect(uses.at(-1)).toBe(1999);
+      expect(f.cursorCalls).toHaveLength(41);
+      expect(last).toMatchObject({
+        continuation: null,
+        state: { reason: "budget" },
+      });
+    }
+  });
+
+  it("shares the bound across the lane switch and keeps short or empty cursor pages going", async () => {
+    const f = fixture((call) => {
+      if (call.index < 40) return reviewFill(call);
+      if (call.index === 40) {
+        const page = reviewFill(call);
+        return ok({ ...value(page), nextCursor: null });
+      }
+      if (call.index === 41) return ok(cursorPage([], "archived-2"));
+      return ok(cursorPage([session(id(70_000))], null));
+    });
+    const { codex } = await f.grant();
+    const { uses, last } = await walk(f, codex);
+    expect(f.cursorCalls[40]).toMatchObject({
+      position: { lane: "archived", cursor: null },
+      limit: 1,
+    });
+    expect(f.cursorCalls[41]).toMatchObject({
+      position: { lane: "archived", cursor: "archived-2" },
+      limit: 1,
+    });
+    expect(uses.at(-1)).toBe(1999);
+    expect(last).toMatchObject({
+      continuation: null,
+      state: { reason: "partial-coverage" },
+    });
+  });
+
+  it("rejects a page larger than the bounded request without publishing it", async () => {
+    // Two sessions would still fit the budget (1998 + 2); only the bounded
+    // request size can reject them. Two children with new parents (1998 + 4)
+    // would also overflow; both must be refused before anything is committed.
+    for (const oversized of [
+      [session(id(60_001)), session(id(60_002))],
+      [child(id(60_001), id(61_001)), child(id(60_002), id(61_002))],
+    ]) {
+      const f = fixture((call) =>
+        call.index <= 40 ? reviewFill(call) : ok(cursorPage(oversized, "x")),
+      );
+      const { codex } = await f.grant();
+      let page = value(await f.refresh(codex));
+      while (f.cursorCalls.length < 41) page = value(await f.next(codex, page));
+      expect(f.cursorCalls[40]!.limit).toBe(1);
+      expect(page).toMatchObject({
+        rows: [],
+        continuation: null,
+        state: { status: "interrupted", reason: "invalid-response" },
+      });
+      expect(f.cursorCalls[0]!.signal.aborted).toBe(true);
+    }
   });
 });

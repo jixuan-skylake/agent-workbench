@@ -188,7 +188,8 @@ export interface CodexThreadPage {
   rawCount: number;
   rows: CodexProjectedThread[];
   excluded: number;
-  /** The vendor's own continuation. null is the only end-of-lane signal. */
+  /** The vendor's own continuation. An explicit null is the only end-of-lane
+   * signal; a page without the field is rejected as malformed. */
   nextCursor: string | null;
 }
 
@@ -507,32 +508,45 @@ function nullish(value: unknown): boolean {
 }
 
 /**
+ * A relation id field after the row-wide sanity check: null when absent or
+ * null (no evidence), the lowercase id when it is a UUID other than the row
+ * itself, or undefined when it is malformed or names the row itself in any
+ * letter case. undefined poisons the whole row to "unknown".
+ */
+function relationId(value: unknown, uuid: string): string | null | undefined {
+  if (nullish(value)) return null;
+  if (!isCatalogUuid(value)) return;
+  const id = value.toLowerCase();
+  return id === uuid ? undefined : id;
+}
+
+/**
  * Kind and direct relation from native fields only (design V3 §6.2). Fork
  * evidence is forkedFromId; child evidence is
  * source.subAgent.thread_spawn.parent_thread_id, cross-checked against
  * parentThreadId when both are present. A null forkedFromId does not prove an
- * independent root, so non-sub-agent rows are "session", not "root". Any
- * contradiction, self reference or unrecognized shape is "unknown".
+ * independent root, so non-sub-agent rows are "session", not "root".
+ *
+ * forkedFromId and parentThreadId are validated for every row before any
+ * source branch is chosen: a non-null malformed value, or one naming the row
+ * itself (any letter case), makes the row "unknown" with no parent, so no
+ * proven edge or reserved parent key can come from a damaged row. A valid
+ * fork may coexist with valid spawn evidence (the fields are independent in
+ * the schema); the direct spawn parent is then the one shown. Any other
+ * contradiction or unrecognized shape is also "unknown".
  */
 function classify(row: object, uuid: string): Classification {
   const source = valueOf(row, "source");
-  const forkedFromId = valueOf(row, "forkedFromId");
-  const parentThreadId = valueOf(row, "parentThreadId");
-  if (!nullish(parentThreadId) && !isCatalogUuid(parentThreadId))
+  const forked = relationId(valueOf(row, "forkedFromId"), uuid);
+  const reportedParent = relationId(valueOf(row, "parentThreadId"), uuid);
+  if (forked === undefined || reportedParent === undefined)
     return unknownRelation;
-  const reportedParent = isCatalogUuid(parentThreadId)
-    ? parentThreadId.toLowerCase()
-    : null;
 
   if (typeof source === "string" && rootSources.has(source)) {
     // parentThreadId is only set for sub-agents; on another source it contradicts.
     if (reportedParent !== null) return unknownRelation;
-    if (nullish(forkedFromId))
-      return { kind: "session", relation: "none", parentUuid: null };
-    if (!isCatalogUuid(forkedFromId)) return unknownRelation;
-    const forked = forkedFromId.toLowerCase();
-    return forked === uuid
-      ? unknownRelation
+    return forked === null
+      ? { kind: "session", relation: "none", parentUuid: null }
       : { kind: "fork", relation: "forked-from", parentUuid: forked };
   }
 
@@ -551,10 +565,9 @@ function classify(row: object, uuid: string): Classification {
   if (!keysWithin(subAgent, ["thread_spawn"], [])) return unknownRelation;
   const spawn = valueOf(subAgent, "thread_spawn");
   if (!isPlainObject(spawn)) return unknownRelation;
-  const spawnParent = valueOf(spawn, "parent_thread_id");
-  if (!isCatalogUuid(spawnParent)) return unknownRelation;
-  const parentUuid = spawnParent.toLowerCase();
-  if (parentUuid === uuid) return unknownRelation;
+  // A spawn parent is required evidence here, so absence is also unknown.
+  const parentUuid = relationId(valueOf(spawn, "parent_thread_id"), uuid);
+  if (parentUuid === null || parentUuid === undefined) return unknownRelation;
   if (reportedParent !== null && reportedParent !== parentUuid)
     return unknownRelation;
   return { kind: "child", relation: "parent", parentUuid };
@@ -572,7 +585,9 @@ function timestamp(value: unknown): string | undefined {
 
 /**
  * Project one thread/list result. Returns undefined for a malformed page (the
- * caller reports invalid-response and publishes nothing from it). Individual
+ * caller reports invalid-response and publishes nothing from it), including a
+ * page without nextCursor: the pinned Rust response always serializes that
+ * field, so its absence must not be taken as the end of a lane. Individual
  * rows outside the exact directory, ephemeral, or with an invalid id or time
  * are excluded and counted; they are not errors. Archived state comes from the
  * request lane, never from the row.
@@ -586,7 +601,7 @@ export function projectThreadList(
       return;
     const data = field(result, "data");
     const next = field(result, "nextCursor");
-    if (!data?.present || !next) return;
+    if (!data?.present || !next?.present) return;
     const list = data.value;
     if (
       !Array.isArray(list) ||
@@ -594,7 +609,7 @@ export function projectThreadList(
       list.length > request.limit
     )
       return;
-    const nextCursor = next.present ? next.value : null;
+    const nextCursor = next.value;
     if (nextCursor !== null && !isCodexCursor(nextCursor)) return;
 
     const rows: CodexProjectedThread[] = [];

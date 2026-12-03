@@ -8,9 +8,14 @@
  * - Codex (only when the ports supply listCursorPage): an active lane then an
  *   archived lane, each continued solely by the vendor's opaque nextCursor.
  *   Short or empty pages with a cursor continue. Both lanes share one budget
- *   of 80 pages and 2000 raw rows plus reserved parent keys. A repeated cursor
- *   is a protocol violation. Native thread ids stay in this service; rows carry
- *   random keys and parent references are mapped to (possibly reserved) keys.
+ *   of 80 pages and 2000 units (raw rows plus reserved parent keys), enforced
+ *   before each request and before any page is committed, so no published or
+ *   retained state exceeds it. A repeated cursor is a protocol violation.
+ *   Native thread ids stay in this service; rows carry random keys and parent
+ *   references are mapped to (possibly reserved) keys.
+ *   Each Codex snapshot is one read session with one stable AbortSignal that
+ *   the port receives on every page. It is aborted when the session ends for
+ *   any reason, even while no page is in flight (see listCursorPage).
  * A failure of one source clears only that source's grant.
  */
 import { randomUUID } from "node:crypto";
@@ -143,8 +148,22 @@ export interface CatalogPorts {
     limit: number,
     signal: AbortSignal,
   ): R<ScopedPage>;
-  /** Optional Codex reader. Without it Codex stays at its fixed unavailable
-   * state and can never be granted. position is the lane and vendor cursor. */
+  /**
+   * Optional Codex reader. Without it Codex stays at its fixed unavailable
+   * state and can never be granted. position is the lane and vendor cursor;
+   * limit may be below the page size near the shared budget.
+   *
+   * signal is the read session's lifecycle signal, not a per-page one: every
+   * page of one snapshot (a refresh and its continuations) receives the same
+   * AbortSignal object, so a port may keep one reader for pages that share it
+   * and must never reuse that reader for a different signal. It is aborted,
+   * after publication authority is withdrawn, when the session ends: the walk
+   * reaches its end or budget, a page fails, a new refresh replaces the
+   * snapshot, the grant is revoked or capture-locked, the view is closed or
+   * replaced, or the document owner is retired. This happens even when no page
+   * is in flight, so the port must start stopping its reader on abort. A new
+   * session always starts from the active lane with no vendor cursor.
+   */
   listCursorPage?(
     scope: CodexBoundScope,
     position: CodexPosition,
@@ -163,6 +182,8 @@ type Transition = {
 
 /** Codex-only walk state. Cleared with its snapshot on every new generation. */
 interface CodexWalk {
+  /** The read session's lifecycle. Aborted once when the session ends. */
+  session: AbortController;
   /** Next position to request, or null after the archived lane ended. */
   next: CodexPosition | null;
   /** lane + cursor pairs already returned, to reject repeats and cycles. */
@@ -275,6 +296,7 @@ function snapshot(source: Source): Snapshot {
     ...(source === codex
       ? {
           codex: {
+            session: new AbortController(),
             next: { lane: "active", cursor: null },
             seen: new Set(),
             reserved: new Map(),
@@ -288,12 +310,31 @@ function snapshot(source: Source): Snapshot {
 function discardSnapshot(source: SourceRuntime): void {
   // A cancelled operation may still await its port. Clear its old maps now,
   // including Codex reservations, so a late page cannot revive old keys.
-  source.snapshot?.rootKeys.clear();
-  source.snapshot?.issued.clear();
-  source.snapshot?.codex?.seen.clear();
-  source.snapshot?.codex?.reserved.clear();
-  source.snapshot?.codex?.parents.clear();
+  const previous = source.snapshot;
   source.snapshot = undefined;
+  previous?.rootKeys.clear();
+  previous?.issued.clear();
+  previous?.codex?.seen.clear();
+  previous?.codex?.reserved.clear();
+  previous?.codex?.parents.clear();
+  // Unpublished first, then tell the port that this exact session is over,
+  // whether or not one of its pages is still in flight.
+  previous?.codex?.session.abort();
+}
+
+/**
+ * Rows to request so that even the worst page fits the shared budget: every
+ * row new and each with a new, unloaded parent costs two units. Near the limit
+ * this asks for fewer rows instead of publishing past it; 0 means no request
+ * can be made safely (one unit left cannot hold a row plus a possible parent).
+ */
+function codexRequestLimit(
+  current: Snapshot,
+  walk: CodexWalk,
+  pageSize: number,
+): number {
+  const remaining = maxRawRows - current.rawRows - walk.reserved.size;
+  return Math.max(0, Math.min(pageSize, Math.floor(remaining / 2)));
 }
 
 function changeState(source: SourceRuntime, change: Transition): void {
@@ -459,18 +500,20 @@ function isCodexReader(value: unknown): value is CodexReaderIdentity {
   );
 }
 
-/** True if adding child -> parent would close a cycle among accepted edges. */
+/** True if adding child -> parent would close a cycle among accepted edges.
+ * parentOf covers committed edges and the edges planned for the current page. */
 function closesCycle(
-  parents: ReadonlyMap<string, string>,
+  parentOf: (id: string) => string | undefined,
+  edges: number,
   child: string,
   parent: string,
 ): boolean {
   let current: string | undefined = parent;
-  // Each accepted edge is visited at most once; the map is acyclic by
-  // construction, so the walk ends within parents.size + 1 steps.
-  for (let steps = 0; current !== undefined && steps <= parents.size; steps++) {
+  // Each accepted edge is visited at most once; the edge set is acyclic by
+  // construction, so the walk ends within edges + 1 steps.
+  for (let steps = 0; current !== undefined && steps <= edges; steps++) {
     if (current === child) return true;
-    current = parents.get(current);
+    current = parentOf(current);
   }
   return false;
 }
@@ -737,6 +780,14 @@ export class Catalog {
 
     const scope = runtime.scope;
     const controller = new AbortController();
+    // A Codex page is only cancelled together with its session (a refresh,
+    // clear or view retirement). Make that explicit so an aborted page can
+    // never leave its session signal live.
+    const session = current.codex?.session;
+    if (session)
+      controller.signal.addEventListener("abort", () => session.abort(), {
+        once: true,
+      });
     const operation: PendingRead = {
       token,
       controller,
@@ -985,6 +1036,16 @@ export class Catalog {
    * the vendor's nextCursor. A null cursor ends the active lane (switch to the
    * archived lane from no cursor) or the whole walk. A repeated lane/cursor
    * pair is a violation and ends this grant without publishing the page.
+   *
+   * Budget: the request is bounded so the worst possible page still fits
+   * (codexRequestLimit), and the page is first planned against overlay maps
+   * without touching the snapshot. Its net change (raw rows, plus new parent
+   * reservations, minus reservations its rows consume) is checked before the
+   * plan is committed, so no state ever holds more than 2000 units.
+   *
+   * Session: every page of this snapshot passes the same session signal. When
+   * no continuation is issued (end or budget) the session is aborted after the
+   * final page is committed; failures abort it through discardSnapshot.
    */
   async #fetchCodexPage(
     view: View,
@@ -1000,15 +1061,13 @@ export class Catalog {
     const listCursorPage = this.ports.listCursorPage?.bind(this.ports);
     if (!walk || !position || !listCursorPage)
       return interrupted("source-error");
+    // A continuation is only issued while a safe request remains and a
+    // refresh starts at the full budget, so this guard is never reached.
+    const limit = codexRequestLimit(current, walk, this.#pageSize);
+    if (limit < 1) return interrupted("source-error");
 
     const result = await settle<Result<CodexScopedPage>>(
-      () =>
-        listCursorPage(
-          scope,
-          position,
-          this.#pageSize,
-          operation.controller.signal,
-        ),
+      () => listCursorPage(scope, position, limit, walk.session.signal),
       sourceError(),
     );
     let abandoned = obsolete();
@@ -1019,21 +1078,37 @@ export class Catalog {
     if (after) return interrupted(after);
     if (!result.ok)
       return interrupted(catalogFailureReason(result.error.reason));
-    const page = readCodexSourcePage(result.value, this.#pageSize);
+    // Checked against the bounded limit: a larger page is a violation.
+    const page = readCodexSourcePage(result.value, limit);
     if (!page) return interrupted("invalid-response");
 
     // The vendor cursor alone decides continuation; page length never does.
     let next: CodexPosition | null;
+    const seenKey =
+      page.nextCursor === null ? null : `${position.lane}\n${page.nextCursor}`;
     if (page.nextCursor === null) {
       next =
         position.lane === "active" ? { lane: "archived", cursor: null } : null;
     } else {
-      const seenKey = `${position.lane}\n${page.nextCursor}`;
-      if (page.nextCursor === position.cursor || walk.seen.has(seenKey))
+      if (
+        page.nextCursor === position.cursor ||
+        (seenKey !== null && walk.seen.has(seenKey))
+      )
         return interrupted("invalid-response");
-      walk.seen.add(seenKey);
       next = { lane: position.lane, cursor: page.nextCursor };
     }
+
+    // Plan the page without mutating the snapshot.
+    const planned = new Map<string, string>(); // new row id -> key
+    const newReserved = new Map<string, string>(); // parent id -> key
+    const consumed = new Set<string>(); // earlier reservations now loaded
+    const newParents = new Map<string, string>(); // child -> parent
+    const loadedKey = (id: string) =>
+      current.rootKeys.get(id) ?? planned.get(id);
+    const reservedKey = (id: string) =>
+      (consumed.has(id) ? undefined : walk.reserved.get(id)) ??
+      newReserved.get(id);
+    const parentOf = (id: string) => walk.parents.get(id) ?? newParents.get(id);
 
     const overlapsEarlierPage = page.rows.some(({ uuid }) =>
       current.rootKeys.has(uuid),
@@ -1042,33 +1117,35 @@ export class Catalog {
     const rows: CodexCatalogRow[] = [];
     for (const row of page.rows) {
       const { uuid } = row;
-      if (current.rootKeys.has(uuid)) continue;
+      if (loadedKey(uuid) !== undefined) continue;
       // A parent that arrives after its child keeps the key reserved for it.
-      const key = walk.reserved.get(uuid) ?? randomUUID();
-      walk.reserved.delete(uuid);
-      current.rootKeys.set(uuid, key);
+      let key = reservedKey(uuid);
+      if (key === undefined) key = randomUUID();
+      else if (newReserved.has(uuid)) newReserved.delete(uuid);
+      else consumed.add(uuid);
+      planned.set(uuid, key);
 
       let { kind, relation } = row;
       let parentKey: string | null = null;
       const parent = row.parentUuid;
       if (parent !== null) {
-        if (parent === uuid || closesCycle(walk.parents, uuid, parent)) {
+        const edges = walk.parents.size + newParents.size;
+        if (parent === uuid || closesCycle(parentOf, edges, uuid, parent)) {
           // Self reference or a cycle is not a proven tree edge.
           kind = "unknown";
           relation = "parent-unknown";
         } else {
-          parentKey =
-            current.rootKeys.get(parent) ?? walk.reserved.get(parent) ?? null;
+          parentKey = loadedKey(parent) ?? reservedKey(parent) ?? null;
           if (parentKey === null) {
             parentKey = randomUUID();
-            walk.reserved.set(parent, parentKey);
+            newReserved.set(parent, parentKey);
           }
-          walk.parents.set(uuid, parent);
+          newParents.set(uuid, parent);
         }
       }
       rows.push({
         key,
-        displayLabel: `${uuid.slice(0, 8)} · ${current.rootKeys.size}`,
+        displayLabel: `${uuid.slice(0, 8)} · ${current.rootKeys.size + planned.size}`,
         updatedAt: row.updatedAt,
         archived,
         kind,
@@ -1076,15 +1153,37 @@ export class Catalog {
         parentKey,
       });
     }
+
+    // Net-change check before commit. Unreachable under the bounded request
+    // (each raw row adds at most one reservation), kept as a fail-closed guard.
+    const units =
+      current.rawRows +
+      page.rawCount +
+      walk.reserved.size -
+      consumed.size +
+      newReserved.size;
+    if (units > maxRawRows) return interrupted("invalid-response");
+
+    // Commit the plan.
+    for (const [id, key] of planned) current.rootKeys.set(id, key);
+    for (const id of consumed) walk.reserved.delete(id);
+    for (const [id, key] of newReserved) walk.reserved.set(id, key);
+    for (const [id, parent] of newParents) walk.parents.set(id, parent);
+    if (seenKey !== null) walk.seen.add(seenKey);
     current.scannedPages++;
     current.rawRows += page.rawCount;
     walk.next = next;
+
     const duplicate = page.rows.length - rows.length;
-    // Reserved parent keys occupy the same bounded row budget.
-    const budget =
-      current.scannedPages >= maxPages ||
-      current.rawRows + walk.reserved.size >= maxRawRows;
-    if (!budget && next !== null) {
+    // Another page is allowed only if a lane remains, pages remain, and a
+    // request of at least one row still fits. Short or empty pages with a
+    // cursor continue; only the vendor's null ends a lane.
+    const more =
+      next !== null &&
+      current.scannedPages < maxPages &&
+      codexRequestLimit(current, walk, this.#pageSize) >= 1;
+    const budget = next !== null && !more;
+    if (more) {
       current.continuation = randomUUID();
       current.issued.add(current.continuation);
     }
@@ -1099,6 +1198,9 @@ export class Catalog {
           ? "changed-while-paging"
           : "partial-coverage",
     });
+    // No further page will be requested in this session: let the port stop
+    // its reader now instead of waiting for an idle timeout.
+    if (!more) walk.session.abort();
 
     return success({
       viewId: view.id,

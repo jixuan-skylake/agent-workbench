@@ -357,3 +357,28 @@ it("checks the host block again at the Codex port and never crosses scope kinds"
     ).listCursorPage,
   ).toBe(undefined);
 });
+
+it("stops the adapter's idle read session through the real bridge on revoke and window removal (R1-1)", async () => {
+  codexList.mockResolvedValue({ ok: true, value: codexPage("vendor-next") });
+  const b = start({ codex: true, confirmCodex: async () => "approved" });
+  const { codex } = await open(b);
+  value(await b.invoke("grantCatalogSource", event(win), codex));
+  const first = value(
+    await b.invoke("readCatalog", event(win), { ...codex, mode: "refresh" }),
+  );
+  expect(first.continuation).toEqual(expect.any(String));
+  const revoked = codexList.mock.calls[0]![3];
+  expect(revoked.aborted).toBe(false);
+  value(await b.invoke("revokeCatalogSource", event(win), codex));
+  expect(revoked.aborted).toBe(true);
+
+  value(await b.invoke("grantCatalogSource", event(win), codex));
+  value(
+    await b.invoke("readCatalog", event(win), { ...codex, mode: "refresh" }),
+  );
+  const removed = codexList.mock.calls[1]![3];
+  expect(removed).not.toBe(revoked);
+  expect(removed.aborted).toBe(false);
+  b.removeWindow(win);
+  expect(removed.aborted).toBe(true);
+});

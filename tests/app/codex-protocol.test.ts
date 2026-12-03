@@ -469,6 +469,97 @@ describe("thread/list projection", () => {
     }
   });
 
+  it("rejects malformed or self fork evidence on every source branch (R1-3)", () => {
+    const spawn = {
+      source: {
+        subAgent: { thread_spawn: { parent_thread_id: parent, depth: 1 } },
+      },
+    };
+    const unknown = {
+      kind: "unknown",
+      relation: "parent-unknown",
+      parentUuid: null,
+    };
+    const cases: Array<[string, Record<string, unknown>, unknown]> = [
+      // A valid independent fork may coexist with spawn evidence; the direct
+      // spawn parent is shown (confirmed in review).
+      [
+        "valid fork with spawn",
+        { ...spawn, forkedFromId: other },
+        { kind: "child", relation: "parent", parentUuid: parent },
+      ],
+      [
+        "malformed fork with spawn",
+        { ...spawn, forkedFromId: "not-a-uuid" },
+        unknown,
+      ],
+      ["empty-string fork with spawn", { ...spawn, forkedFromId: "" }, unknown],
+      ["self fork with spawn", { ...spawn, forkedFromId: child }, unknown],
+      [
+        "self fork alias with spawn",
+        { ...spawn, forkedFromId: child.toUpperCase() },
+        unknown,
+      ],
+      [
+        "self fork alias on a root source",
+        { source: "exec", forkedFromId: child.toUpperCase() },
+        unknown,
+      ],
+      [
+        "malformed fork on a parentless sub-agent",
+        { source: { subAgent: "review" }, forkedFromId: 5 },
+        unknown,
+      ],
+      [
+        "self fork on another sub-agent",
+        { source: { subAgent: { other: "x" } }, forkedFromId: child },
+        unknown,
+      ],
+      [
+        "self parentThreadId alias on a parentless sub-agent",
+        {
+          source: { subAgent: "compact" },
+          parentThreadId: child.toUpperCase(),
+        },
+        unknown,
+      ],
+      [
+        "self spawn parent alias",
+        {
+          source: {
+            subAgent: {
+              thread_spawn: { parent_thread_id: child.toUpperCase(), depth: 1 },
+            },
+          },
+        },
+        unknown,
+      ],
+      [
+        "top-level parent contradicts spawn parent",
+        { ...spawn, parentThreadId: other.toUpperCase() },
+        unknown,
+      ],
+    ];
+    for (const [name, change, expected] of cases) {
+      expect(project([thread(change)])?.rows, name).toEqual([
+        {
+          uuid: child,
+          updatedAt: "2026-05-28T20:26:40.000Z",
+          ...(expected as object),
+        },
+      ]);
+    }
+    // Real schema rows may omit the optional fork/parent fields entirely.
+    const bare: Record<string, unknown> = thread(spawn);
+    delete bare.forkedFromId;
+    delete bare.parentThreadId;
+    expect(project([bare])?.rows[0]).toMatchObject({
+      kind: "child",
+      relation: "parent",
+      parentUuid: parent,
+    });
+  });
+
   it("excludes rows outside the exact bound directory or with invalid fields", () => {
     const excluded = [
       { id: "not-a-uuid" },
@@ -539,9 +630,13 @@ describe("thread/list projection", () => {
       excluded: 0,
       nextCursor: "next-page_1",
     });
-    expect(
-      projectThreadList({ data: [] }, { cwd, limit: 25 })?.nextCursor,
-    ).toBe(null);
+    // The pinned Rust response always serializes next_cursor; only an explicit
+    // null ends a lane. A missing field is malformed, not an end signal (R1-4).
+    expect(project([], null)?.nextCursor).toBe(null);
+    expect(projectThreadList({ data: [] }, { cwd, limit: 25 })).toBe(undefined);
+    expect(projectThreadList({ data: [thread()] }, { cwd, limit: 25 })).toBe(
+      undefined,
+    );
     for (const cursor of ["", "a".repeat(4097), "游标", 5, {}])
       expect(project([], cursor), JSON.stringify(cursor)).toBe(undefined);
     expect(project([thread(), thread({ id: parent })], null, 1)).toBe(

@@ -33,7 +33,12 @@ export type CatalogSourceAdapter = Pick<
 >;
 
 /** A trusted Codex reader (the main-process helper client, later package).
- * It receives only Codex scopes and never a renderer-chosen profile. */
+ * It receives only Codex scopes and never a renderer-chosen profile.
+ * listCursorPage's signal is the core's per-snapshot read-session signal (see
+ * CatalogPorts.listCursorPage): the same object for every page of one session,
+ * aborted when that session ends even if no page is in flight. These ports
+ * pass it through unchanged, so the adapter can bind one reader to it and stop
+ * that reader on abort. */
 export interface CodexCatalogSourceAdapter {
   prepareSource(
     project: ProjectScope,

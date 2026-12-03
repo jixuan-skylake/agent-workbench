@@ -332,7 +332,14 @@ export function validateCatalogRow(
 
     const { kind, relation, parentKey } = record;
     if (updatedAt === null || archived === "unknown") return;
-    if (parentKey !== null && (!isCatalogUuid(parentKey) || parentKey === key))
+    // UUID syntax is case-insensitive, so a self edge is also rejected when the
+    // two spellings differ only in letter case. This tightens only the self
+    // check; key casing is otherwise accepted as before.
+    if (
+      parentKey !== null &&
+      (!isCatalogUuid(parentKey) ||
+        parentKey.toLowerCase() === key.toLowerCase())
+    )
       return;
     const allowed = codexRelations.find(
       ([k, r, hasParent]) =>
