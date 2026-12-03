@@ -12,8 +12,10 @@
  * prepared G3 candidate. Both first pass the same per-run test gate (private
  * area and userData, the trusted runner's run record, a launch claimed once);
  * the synthetic construct then runs the frozen helper bytes and journals its
- * own children, the G3 candidate binds the runner's sample hash. A renderer,
- * IPC, fixture or sample file can never choose a profile, command or binary. Codex consent uses its own native sheet, a lost Codex reader clears
+ * own children, the G3 candidate binds the runner's sample hash. A fixture
+ * supplies G2's simulated paths. Neither renderer, IPC, fixture nor sample
+ * controls the real profile, command or executable code. Codex consent
+ * uses its own native sheet, a lost Codex reader clears
  * only its own grant, and Quit completes only after every owned process
  * (coordinator, Claude utility, Codex helper) has actually exited.
  */

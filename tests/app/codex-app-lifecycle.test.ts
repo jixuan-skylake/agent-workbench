@@ -3,7 +3,7 @@
  * (P3 R2, review I5a). Pure stubs only: no Electron, no process.
  *
  * A product Quit succeeds only when the app was alive, main answered the
- * request with the expected receipt before scheduling Quit, and the app's
+ * request with the expected receipt after registering a deferred Quit, and the app's
  * own process then exited with code 0 and no signal within the limit.
  * Everything else (delivery failure, a wrong receipt, an already exited
  * process, a non-zero code, a signal, a timeout) is reported with its
@@ -16,6 +16,8 @@ import {
   cleanupOwnedApp,
   launchOwned,
   productQuit,
+  withOwnedAcceptance,
+  type AcceptanceExit,
   type OwnedApp,
 } from "../ui/codex-app-lifecycle.ts";
 
@@ -129,6 +131,123 @@ describe("productQuit", () => {
     expect(
       await productQuit(stub({ receipt: () => new Promise(() => {}) }), 50),
     ).toMatchObject({ productQuit: false, exited: false });
+  });
+});
+
+describe("withOwnedAcceptance", () => {
+  it("attempts Quit even when setup fails before the body calls finish", async () => {
+    const app = stub({ exit: { code: 0, signal: null } });
+    const failure = new Error("could not read journal");
+    const evidence: AcceptanceExit[] = [];
+    await expect(
+      withOwnedAcceptance(
+        app,
+        500,
+        (result) => {
+          evidence.push(result);
+        },
+        async () => {
+          throw failure;
+        },
+      ),
+    ).rejects.toBe(failure);
+    expect(app.requestQuit).toHaveBeenCalledTimes(1);
+    expect(app.kills).toBe(0);
+    expect(evidence).toMatchObject([
+      { quit: { productQuit: true, code: 0, signal: null }, cleanup: null },
+    ]);
+  });
+
+  it("only attempts fallback once after a rejected Quit request", async () => {
+    const app = stub({
+      receipt: async () => {
+        throw new Error("delivery");
+      },
+    });
+    const record = vi.fn();
+    await withOwnedAcceptance(app, 50, record, async (finish) => {
+      const attempt = await finish();
+      expect(await finish()).toBe(attempt);
+      expect(attempt).toMatchObject({
+        quit: { productQuit: false, exited: false, reason: "delivery-failed" },
+        cleanup: { exitObserved: true, code: null, signal: "SIGKILL" },
+      });
+    });
+    expect(app.requestQuit).toHaveBeenCalledTimes(1);
+    expect(app.kills).toBe(1);
+    expect(app.closes).toBe(1);
+    expect(record).toHaveBeenCalledTimes(1);
+  });
+
+  it("records an unobserved exit without treating fallback as success", async () => {
+    const app = stub({ exit: "never", exitAfterKill: "never" });
+    const record = vi.fn();
+    await withOwnedAcceptance(app, 50, record, async (finish) => {
+      await finish();
+    });
+    expect(record).toHaveBeenCalledWith({
+      quit: {
+        productQuit: false,
+        reason: "timeout",
+        requestDelivered: true,
+        exited: false,
+        code: null,
+        signal: null,
+      },
+      cleanup: { exitObserved: false, code: null, signal: null },
+      quitError: false,
+      cleanupError: false,
+    });
+  });
+
+  it("records Quit and fallback exceptions while preserving the proof error", async () => {
+    const proofError = new Error("counter mismatch");
+    const app = stub({});
+    app.hasExited = () => {
+      throw new Error("handle unavailable");
+    };
+    const record = vi.fn();
+    await expect(
+      withOwnedAcceptance(app, 50, record, async () => {
+        throw proofError;
+      }),
+    ).rejects.toBe(proofError);
+    expect(record).toHaveBeenCalledWith({
+      quit: null,
+      cleanup: null,
+      quitError: true,
+      cleanupError: true,
+    });
+  });
+
+  it("does not repeat Quit or mask a later proof error if evidence recording fails", async () => {
+    const app = stub({ exit: { code: 0, signal: null } });
+    const failure = new Error("post-exit journal proof");
+    const record = vi.fn(async () => {
+      throw new Error("record unavailable");
+    });
+    const fallbackRecord = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    try {
+      await expect(
+        withOwnedAcceptance(app, 500, record, async (finish) => {
+          await finish();
+          throw failure;
+        }),
+      ).rejects.toBe(failure);
+      expect(app.requestQuit).toHaveBeenCalledTimes(1);
+      expect(app.kills).toBe(0);
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(fallbackRecord).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          quit: expect.objectContaining({ productQuit: true }),
+        }),
+      );
+    } finally {
+      fallbackRecord.mockRestore();
+    }
   });
 });
 

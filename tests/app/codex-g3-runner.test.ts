@@ -40,6 +40,7 @@ const bound = {
   sha256: "b".repeat(64),
   spec: { projectPath: "/approved/project", samples: [sample] },
 };
+const launchId = "11111111-1111-4111-8111-111111111111";
 const complete: CodexProfileCapture = {
   complete: true,
   problems: [],
@@ -94,9 +95,11 @@ function steps(overrides: Partial<G3Steps> = {}) {
     launch: async () => {
       calls.push("launch");
       return {
+        launchId,
         construct: async () => ({
           kind: "g3-candidate",
           specSha256: bound.sha256,
+          launchId,
         }),
         observe: async () => {
           calls.push("observe");
@@ -209,6 +212,32 @@ describe("runCodexG3", () => {
     expect(calls).not.toContain("observe");
     expect(calls).toContain("quit");
   });
+
+  it.each([undefined, "22222222-2222-4222-8222-222222222222"])(
+    "still quits and records a construct with matching sample but launch marker %s",
+    async (observedLaunchId) => {
+      const { calls, steps: s } = steps();
+      const launch = s.launch;
+      s.launch = async (b) => ({
+        ...(await launch(b)),
+        construct: async () => ({
+          kind: "g3-candidate",
+          specSha256: b.sha256,
+          launchId: observedLaunchId,
+        }),
+      });
+      const report = await runCodexG3("/private/g3.json", s);
+      expect(report).toMatchObject({
+        verdict: "NOT RUN",
+        reason: "construct-mismatch",
+        appQuit: okQuit,
+      });
+      expect(calls).not.toContain("observe");
+      expect(calls).toContain("quit");
+      expect(calls).not.toContain("cleanup");
+      expect(calls).toContain("write:report");
+    },
+  );
 
   it("keeps the trace and labels the after snapshot when exit is unconfirmed", async () => {
     const { calls, steps: s } = steps();

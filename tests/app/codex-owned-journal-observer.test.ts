@@ -32,21 +32,21 @@ async function journal() {
 
 it("accepts not-created only before the first sighting and when expected", async () => {
   const path = await journal();
-  const observer = new OwnedJournalObserver(path);
-  expect(await observer.read({ allowMissing: true })).toEqual({
+  const observer = new OwnedJournalObserver(path, testRun);
+  expect(await observer.read({ launchIds: [] })).toEqual({
     status: "missing",
   });
-  expect((await observer.read({ allowMissing: false })).status).toBe("invalid");
+  expect((await observer.read({ launchIds: [run] })).status).toBe("invalid");
 });
 
 it("follows a growing history and summarizes it", async () => {
   const path = await journal();
-  const observer = new OwnedJournalObserver(path);
+  const observer = new OwnedJournalObserver(path, testRun);
   await writeFile(path, head);
-  const first = await observer.read({ allowMissing: false });
+  const first = await observer.read({ launchIds: [run] });
   expect(first).toMatchObject({ status: "ok", summary: { unexited: 1 } });
   await appendFile(path, tail);
-  expect(await observer.read({ allowMissing: false })).toMatchObject({
+  expect(await observer.read({ launchIds: [run] })).toMatchObject({
     status: "ok",
     summary: { unexited: 0, exited: 1 },
   });
@@ -62,20 +62,63 @@ it("refuses a seen journal that disappeared, emptied, shrank or was rewritten", 
       writeFile(path, head.replace('"pid":9', '"pid":8') + tail),
   ]) {
     const path = await journal();
-    const observer = new OwnedJournalObserver(path);
+    const observer = new OwnedJournalObserver(path, testRun);
     await writeFile(path, head);
-    expect((await observer.read({ allowMissing: true })).status).toBe("ok");
+    expect((await observer.read({ launchIds: [run] })).status).toBe("ok");
     await change(path);
-    // Even with allowMissing, a seen file can never become "missing".
-    expect((await observer.read({ allowMissing: true })).status).toBe(
-      "invalid",
-    );
+    // A missing or rewritten file is invalid even after a valid sighting.
+    expect((await observer.read({ launchIds: [run] })).status).toBe("invalid");
     // An invalid observer stays invalid.
     await writeFile(path, head + tail);
-    expect((await observer.read({ allowMissing: true })).status).toBe(
-      "invalid",
-    );
+    expect((await observer.read({ launchIds: [run] })).status).toBe("invalid");
     await rm(dir!, { recursive: true, force: true });
     dir = undefined;
   }
+});
+
+const nextRun = "44444444-4444-4444-8444-444444444444";
+const foreign = "55555555-5555-4555-8555-555555555555";
+const second = line({ n: 1, event: "construct", run: nextRun, testRun });
+
+it.each([
+  ["another test run", head.replace(testRun, foreign), [run]],
+  ["a different launch", head.replaceAll(run, foreign), [run]],
+  ["a missing construct", head.split("\n").slice(1).join("\n"), [run]],
+  ["an omitted second launch", head + tail, [run, nextRun]],
+  ["out-of-order launches", second + head + tail, [run, nextRun]],
+  ["an extra launch", head + tail + second, [run]],
+  ["a log in a disabled area", head + tail, []],
+])("rejects %s on first observation", async (_name, text, launchIds) => {
+  const path = await journal();
+  const observer = new OwnedJournalObserver(path, testRun);
+  await writeFile(path, text);
+  expect(await observer.read({ launchIds })).toEqual({ status: "invalid" });
+});
+
+it("rejects a foreign run appended after a previously valid launch", async () => {
+  const path = await journal();
+  const observer = new OwnedJournalObserver(path, testRun);
+  await writeFile(path, head + tail);
+  expect((await observer.read({ launchIds: [run] })).status).toBe("ok");
+  await appendFile(path, second.replace(testRun, foreign));
+  expect((await observer.read({ launchIds: [run, nextRun] })).status).toBe(
+    "invalid",
+  );
+  await writeFile(path, head + tail + second);
+  expect((await observer.read({ launchIds: [run, nextRun] })).status).toBe(
+    "invalid",
+  );
+});
+
+it("accepts the exact trusted launch order on append and final read", async () => {
+  const path = await journal();
+  const observer = new OwnedJournalObserver(path, testRun);
+  await writeFile(path, head + tail);
+  expect((await observer.read({ launchIds: [run] })).status).toBe("ok");
+  await appendFile(path, second);
+  for (let read = 0; read < 2; read++)
+    expect(await observer.read({ launchIds: [run, nextRun] })).toMatchObject({
+      status: "ok",
+      summary: { runs: 2, unexited: 0 },
+    });
 });

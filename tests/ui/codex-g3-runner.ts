@@ -9,13 +9,16 @@
  *   2. create the private evidence directory, capture the before baseline
  *      and write it. Incomplete: NOT RUN, no launch;
  *   3. launch; confirm main built the G3 candidate bound to the same sample
- *      hash (else NOT RUN, nothing observed); observe; revoke;
+ *      hash and runner-generated launch id (else NOT RUN, nothing observed);
+ *      observe; revoke. The synthetic owned-child journal belongs only to G2;
+ *      G3 uses its own test app's observed exit and never infers exit from
+ *      absence of a journal;
  *   4. always attempt the product Quit and keep its complete outcome (request
  *      delivered, receipt, exit code and signal). If the process was not seen
  *      to exit, the runner's test cleanup runs and its own outcome is kept
  *      too; the after snapshot says whether it followed an observed product
- *      Quit. A launch that started but never became ready is reclaimed by
- *      the launcher (PartialLaunchError) and recorded the same way;
+ *      Quit. For a launch that started but never became ready, the launcher
+ *      attempts cleanup and the PartialLaunchError carries what it observed;
  *   5. capture and write the after baseline, re-read the sample and require
  *      the same hash, write the report.
  * Each failure is recorded in the trace and lowers the verdict; nothing is
@@ -75,8 +78,14 @@ export function decideSample(
 }
 
 export interface G3Session {
-  /** What main actually built (main-only marker), and the bound hash. */
-  construct(): Promise<{ kind: string; specSha256?: string }>;
+  /** Launch id used in the runner's own startup arguments. */
+  launchId: string;
+  /** What main actually built, the bound hash, and its claimed launch id. */
+  construct(): Promise<{
+    kind: string;
+    specSha256?: string;
+    launchId?: string;
+  }>;
   observe(samples: readonly CodexG3Sample[]): Promise<G3Observation[]>;
   /** After revoke: visible rows and how many sample ids main now misses. */
   revoke(samples: readonly CodexG3Sample[]): Promise<{
@@ -152,7 +161,8 @@ export async function runCodexG3(
       const construct = await session.construct();
       mismatch =
         construct.kind !== "g3-candidate" ||
-        construct.specSha256 !== bound.sha256;
+        construct.specSha256 !== bound.sha256 ||
+        construct.launchId !== session.launchId;
     } catch {
       mismatch = true;
     }

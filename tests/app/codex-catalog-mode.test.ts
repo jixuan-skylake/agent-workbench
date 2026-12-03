@@ -78,7 +78,7 @@ const helper = fileURLToPath(
 const cleanups: Array<() => Promise<void>> = [];
 /** Areas that must be kept because an owned exit was not confirmed. */
 const keep = new Set<string>();
-afterEach(async () => {
+async function runCleanups() {
   const errors: unknown[] = [];
   while (cleanups.length) {
     try {
@@ -88,7 +88,8 @@ afterEach(async () => {
     }
   }
   if (errors.length) throw errors[0];
-});
+}
+afterEach(runCleanups);
 
 async function area(): Promise<string> {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "aw-codex-mode-")));
@@ -97,6 +98,53 @@ async function area(): Promise<string> {
   });
   return dir;
 }
+
+/** Register close ahead of the same area's removal callback. */
+function closeBeforeRemoval(
+  dir: string,
+  close: () => Promise<{ exitObserved: boolean }>,
+) {
+  cleanups.push(async () => {
+    // Keep the area even if close rejects. Only this client's confirmed exit
+    // can release the area for the later removal callback.
+    keep.add(dir);
+    const closed = await close();
+    if (!closed.exitObserved) {
+      throw new Error(`owned exit unconfirmed; kept ${dir}`);
+    }
+    keep.delete(dir);
+  });
+}
+
+describe("synthetic client teardown", () => {
+  it.each(["rejected", "unconfirmed", "confirmed"] as const)(
+    "preserves the actual cleanup result and area for %s exit",
+    async (outcome) => {
+      const dir = await area();
+      const failure = new Error("close rejected");
+      closeBeforeRemoval(dir, async () => {
+        if (outcome === "rejected") throw failure;
+        return { exitObserved: outcome === "confirmed" };
+      });
+      try {
+        const cleanup = runCleanups();
+        if (outcome === "confirmed") {
+          await cleanup;
+          await expect(lstat(dir)).rejects.toMatchObject({ code: "ENOENT" });
+        } else {
+          if (outcome === "rejected")
+            await expect(cleanup).rejects.toBe(failure);
+          else await expect(cleanup).rejects.toThrow("owned exit unconfirmed");
+          expect((await lstat(dir)).isDirectory()).toBe(true);
+        }
+      } finally {
+        // This case never launches any client, so its own fixture is safe to remove.
+        keep.delete(dir);
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+});
 
 function value<T>(result: Result<T>): T {
   if (!result.ok) throw new Error(JSON.stringify(result.error));
@@ -234,6 +282,18 @@ describe("selectCodexCatalogMode", () => {
           argv: [userDataArg, ...extra, ...runArgs],
         }),
       ).toEqual({ kind: "off" });
+  });
+
+  it("rejects a duplicate absolute userData argument for both constructs", () => {
+    for (const construct of [[fixtureArg], specArgs]) {
+      expect(
+        selectCodexCatalogMode({
+          ...base,
+          argv: [userDataArg, userDataArg, ...construct, ...runArgs],
+        }),
+        construct[0],
+      ).toEqual({ kind: "off" });
+    }
   });
 
   it("selects exactly one gated construct bound to this run and launch", () => {
@@ -409,28 +469,18 @@ describe("per-run test instance binding (both constructs)", () => {
     await chmod(s.userData, 0o700);
     const linked = join(await area(), "link-area");
     await symlink(s.dir, linked);
-    expect(
-      await verifyCodexTestRun({
-        ...s.mode(),
-        area: linked,
-        userData: join(linked, "workbench"),
-        fixturePath: join(linked, "codex-fixture.json"),
-      }),
-    ).toBe(false);
-    expect(
-      await verifyCodexTestRun({
-        ...s.mode(),
-        area: "/",
-        userData: "/workbench",
-      }),
-    ).toBe(false);
-    expect(
-      await verifyCodexTestRun({
-        ...s.mode(),
-        area: homedir(),
-        userData: join(homedir(), "workbench"),
-      }),
-    ).toBe(false);
+    for (const mode of [s.mode(), g3Mode(s)]) {
+      for (const outside of [linked, "/", homedir()]) {
+        expect(
+          await verifyCodexTestRun({
+            ...mode,
+            area: outside,
+            userData: join(outside, "workbench"),
+          }),
+          `${mode.kind} ${outside}`,
+        ).toBe(false);
+      }
+    }
   });
 });
 
@@ -448,7 +498,7 @@ describe("planCodexConstruct", () => {
     expect(await planCodexConstruct({ kind: "off" }, { helperPath })).toEqual({
       kind: "off",
     });
-    // A changed helper, a fixture naming a script, a 0644 fixture: off.
+    // A changed helper or a fixture naming a script is refused.
     const dir = await area();
     const copy = join(dir, "helper.mjs");
     await writeFile(copy, `${await readFile(helper, "utf8")}\n//x`);
@@ -464,6 +514,42 @@ describe("planCodexConstruct", () => {
     expect(await planCodexConstruct(s.mode(), { helperPath })).toEqual({
       kind: "off",
     });
+  });
+
+  it.each([0o400, 0o640, 0o644])(
+    "refuses a fixture with mode %i after the area was claimed",
+    async (mode) => {
+      const s = await syntheticArea();
+      await chmod(s.fixtureFile, mode);
+      expect(await planCodexConstruct(s.mode(), { helperPath })).toEqual({
+        kind: "off",
+      });
+    },
+  );
+
+  it("rejects fixture paths outside the area or a home inside userData", async () => {
+    const s = await syntheticArea();
+    const outside = await syntheticArea();
+    const fixture = {
+      home: s.home,
+      appRoot: s.appRoot,
+      executable: s.executable,
+    };
+    const nestedHome = join(s.userData, "home");
+    await mkdir(nestedHome);
+    for (const invalid of [
+      { home: outside.home },
+      { home: s.userData },
+      { home: nestedHome },
+      { appRoot: outside.appRoot },
+      { executable: outside.executable },
+    ]) {
+      await writePrivate(s.fixtureFile, { ...fixture, ...invalid });
+      expect(
+        await planCodexConstruct(s.mode(), { helperPath }),
+        JSON.stringify(invalid),
+      ).toEqual({ kind: "off" });
+    }
   });
 
   it("refuses when Electron's actual userData is not the gated one", async () => {
@@ -501,6 +587,32 @@ describe("planCodexConstruct", () => {
       await planCodexConstruct(g3Mode(s), { helperPath, readSpec }),
     ).toEqual({ kind: "off" });
     await chmod(s.dir, 0o700);
+    expect(
+      await planCodexConstruct(g3Mode(s), {
+        helperPath,
+        readSpec,
+        actualUserData: join(s.dir, "other"),
+      }),
+    ).toEqual({ kind: "off" });
+    const linked = join(await area(), "linked");
+    await symlink(s.dir, linked);
+    for (const outside of [linked, "/", homedir()]) {
+      expect(
+        await planCodexConstruct(
+          { ...g3Mode(s), area: outside, userData: join(outside, "workbench") },
+          { helperPath, readSpec },
+        ),
+        outside,
+      ).toEqual({ kind: "off" });
+    }
+    const linkedUserData = join(s.dir, "linked-workbench");
+    await symlink(s.userData, linkedUserData);
+    expect(
+      await planCodexConstruct(
+        { ...g3Mode(s), userData: linkedUserData },
+        { helperPath, readSpec },
+      ),
+    ).toEqual({ kind: "off" });
     expect(readSpec).not.toHaveBeenCalled();
     const mode = g3Mode(s);
     expect(
@@ -573,13 +685,7 @@ describe("synthetic construct with the owned journal", () => {
       },
     });
     // Close before the area cleanup runs; keep the area if exit is unproven.
-    cleanups.push(async () => {
-      const closed = await c.close();
-      if (!closed.exitObserved) {
-        keep.add(s.dir);
-        throw new Error(`owned exit unconfirmed; kept ${s.dir}`);
-      }
-    });
+    closeBeforeRemoval(s.dir, () => c.close());
     const adapter = createCodexSourceAdapter(c);
     const directoryIdentity = {
       selectedPath: s.project,
@@ -606,7 +712,7 @@ describe("synthetic construct with the owned journal", () => {
       scope,
       construct,
       plan,
-      observer: new OwnedJournalObserver(plan.journalPath),
+      observer: new OwnedJournalObserver(plan.journalPath, s.runId),
     };
   }
 
@@ -637,7 +743,7 @@ describe("synthetic construct with the owned journal", () => {
     expect(page.rows).toHaveLength(1);
     expect(page.nextCursor).toBe("a1");
     expect(JSON.stringify(page)).not.toMatch(/SENTINEL/);
-    const during = await w.observer.read({ allowMissing: false });
+    const during = await w.observer.read({ launchIds: [w.plan.launchId] });
     if (during.status !== "ok") throw new Error(during.status);
     expect(during.summary.perRun[w.plan.launchId]).toMatchObject({
       spawned: 2,
@@ -645,7 +751,7 @@ describe("synthetic construct with the owned journal", () => {
       unexited: 1,
     });
     expect(await w.c.close()).toEqual({ exitObserved: true });
-    const after = await w.observer.read({ allowMissing: false });
+    const after = await w.observer.read({ launchIds: [w.plan.launchId] });
     if (after.status !== "ok") throw new Error(after.status);
     expect(after.summary.perRun[w.plan.launchId]).toMatchObject({
       spawned: 2,
@@ -659,7 +765,7 @@ describe("synthetic construct with the owned journal", () => {
     const w = await client({ onEof: "ignore", onTerm: "ignore" });
     await firstPage(w);
     expect(await w.c.close()).toEqual({ exitObserved: true });
-    const after = await w.observer.read({ allowMissing: false });
+    const after = await w.observer.read({ launchIds: [w.plan.launchId] });
     if (after.status !== "ok") throw new Error(after.status);
     expect(after.summary.unexited).toBe(0);
     expect(after.summary.signals).toContain("SIGKILL");
@@ -676,9 +782,9 @@ describe("synthetic construct with the owned journal", () => {
     expect(await w.c.close()).toEqual({ exitObserved: true });
     expect(w.construct.journal().failed).toBe(1);
     expect((await lstat(`${w.plan.journalPath}.failed`)).isFile()).toBe(true);
-    expect((await w.observer.read({ allowMissing: false })).status).toBe(
-      "invalid",
-    );
+    expect(
+      (await w.observer.read({ launchIds: [w.plan.launchId] })).status,
+    ).toBe("invalid");
   });
 });
 

@@ -8,8 +8,10 @@
  * - summarizeOwnedChildren: interprets the journal written by main's
  *   synthetic launcher (src/main/codex-catalog-mode.ts). Each launch is one
  *   contiguous block that starts with its own construct line (n = 1, the
- *   launch id as `run`, the bound test run as `testRun`). Within a launch the
- *   line counter n has no gaps, spawn sequence numbers start at 1 without
+ *   launch id as `run`, the bound test run as `testRun`). Compare both with
+ *   the runner's trusted run and complete ordered launch list on every read.
+ *   Within a launch the line counter n has no gaps and spawn sequence
+ *   numbers start at 1 without
  *   gaps, every event carries exactly its fields, an exit has a lawful
  *   terminal state (an integer code and no signal, or no code and a signal),
  *   and spawn-error may settle only a spawn that never had a PID. Anything
@@ -18,8 +20,8 @@
  * - OwnedJournalObserver: remembers the exact text it has already seen. A
  *   later read must keep that history as a prefix; a seen journal that
  *   disappears, empties, shrinks or is rewritten is INVALID, permanently.
- *   ENOENT is "missing" only before the first sighting and only when the
- *   caller expects that (a disabled construct never creates the file).
+ *   ENOENT is "missing" only before the first sighting and when the expected
+ *   launch list is empty (a disabled construct never creates the file).
  */
 import { readFile } from "node:fs/promises";
 
@@ -85,6 +87,7 @@ const nonEmpty = (value: unknown) =>
 
 export function summarizeOwnedChildren(
   entries: readonly Record<string, unknown>[],
+  expected: { runId: string | null; launchIds: readonly string[] },
 ): OwnedChildren | undefined {
   if (entries.length === 0) return undefined;
   const perRun: Record<string, RunSummary> = {};
@@ -104,7 +107,13 @@ export function summarizeOwnedChildren(
       return undefined;
     const run = entry.run as string;
     if (event === "construct") {
-      if (entry.n !== 1 || seen.has(run) || !nonEmpty(entry.testRun))
+      if (
+        entry.n !== 1 ||
+        seen.has(run) ||
+        expected.runId === null ||
+        entry.testRun !== expected.runId ||
+        run !== expected.launchIds[seen.size]
+      )
         return undefined;
       seen.add(run);
       current = run;
@@ -156,6 +165,7 @@ export function summarizeOwnedChildren(
     child.settled = true;
     summary.exited++;
   }
+  if (seen.size !== expected.launchIds.length) return undefined;
   const all = Object.values(perRun);
   for (const summary of all)
     summary.unexited = summary.spawned - summary.exited;
@@ -180,23 +190,33 @@ export class OwnedJournalObserver {
   #seen: string | null = null;
   #invalid = false;
 
-  // A plain field: Node's type stripping does not support parameter
-  // properties, and the runner loads this file directly.
-  readonly path: string;
+  // Use fields because the runner loads this TypeScript with Node's type stripping.
+  readonly #path: string;
+  readonly #runId: string | null;
 
-  constructor(path: string) {
-    this.path = path;
+  constructor(path: string, runId: string | null) {
+    this.#path = path;
+    this.#runId = runId;
   }
 
-  async read(expect: { allowMissing: boolean }): Promise<ObservedJournal> {
+  async read(expected: {
+    launchIds: readonly string[];
+  }): Promise<ObservedJournal> {
     if (this.#invalid) return { status: "invalid" };
-    const read = await readJsonLines(this.path);
-    if (read.status === "missing" && this.#seen === null && expect.allowMissing)
+    const read = await readJsonLines(this.#path);
+    if (
+      read.status === "missing" &&
+      this.#seen === null &&
+      expected.launchIds.length === 0
+    )
       return { status: "missing" };
     const summary =
       read.status === "ok" &&
       (this.#seen === null || read.text.startsWith(this.#seen))
-        ? summarizeOwnedChildren(read.entries)
+        ? summarizeOwnedChildren(read.entries, {
+            runId: this.#runId,
+            launchIds: expected.launchIds,
+          })
         : undefined;
     if (read.status !== "ok" || !summary) {
       this.#invalid = true;

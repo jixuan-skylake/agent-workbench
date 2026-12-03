@@ -33,6 +33,11 @@ async function area() {
 const run = "11111111-1111-4111-8111-111111111111";
 const other = "22222222-2222-4222-8222-222222222222";
 const testRun = "33333333-3333-4333-8333-333333333333";
+const summarize = (
+  entries: readonly Record<string, unknown>[],
+  launchIds: readonly string[] = [run],
+) => summarizeOwnedChildren(entries, { runId: testRun, launchIds });
+
 const line = (entry: object) => `${JSON.stringify(entry)}\n`;
 const construct = (r = run) => ({ n: 1, event: "construct", run: r, testRun });
 const spawn = (
@@ -89,7 +94,7 @@ it("distinguishes a missing file from an empty, partial, unreadable or malformed
 
 it("counts an owned child as exited only after its recorded terminal state", () => {
   const entries = [construct(), spawn(2, 1), exit(3, 1), spawn(4, 2)];
-  expect(summarizeOwnedChildren(entries)).toMatchObject({
+  expect(summarize(entries)).toMatchObject({
     runs: 1,
     spawned: 2,
     exited: 1,
@@ -97,16 +102,13 @@ it("counts an owned child as exited only after its recorded terminal state", () 
     signals: [null],
     launches: ["preflight", "server"],
   });
-  const settled = summarizeOwnedChildren([
-    ...entries,
-    exit(5, 2, null, "SIGKILL"),
-  ]);
+  const settled = summarize([...entries, exit(5, 2, null, "SIGKILL")]);
   expect(settled).toMatchObject({ exited: 2, unexited: 0 });
   expect(settled!.signals).toEqual([null, "SIGKILL"]);
   expect(settled!.perRun[run]).toMatchObject({ spawned: 2, unexited: 0 });
   // A spawn that never had a PID may settle with spawn-error.
   expect(
-    summarizeOwnedChildren([
+    summarize([
       construct(),
       spawn(2, 1, null),
       { n: 3, event: "spawn-error", run, seq: 1 },
@@ -114,19 +116,22 @@ it("counts an owned child as exited only after its recorded terminal state", () 
   ).toMatchObject({ spawned: 1, exited: 1, unexited: 0 });
   // Two launches, one after the other.
   expect(
-    summarizeOwnedChildren([
-      construct(),
-      spawn(2, 1),
-      exit(3, 1),
-      construct(other),
-      spawn(2, 1, 7, other),
-      exit(3, 1, 0, null, other),
-    ]),
+    summarize(
+      [
+        construct(),
+        spawn(2, 1),
+        exit(3, 1),
+        construct(other),
+        spawn(2, 1, 7, other),
+        exit(3, 1, 0, null, other),
+      ],
+      [run, other],
+    ),
   ).toMatchObject({ runs: 2, spawned: 2, unexited: 0 });
 });
 
 it("rejects journals that cannot prove every launch and terminal state", () => {
-  const cases: Array<[string, Record<string, unknown>[]]> = [
+  const cases: Array<[string, Record<string, unknown>[], string[]?]> = [
     ["empty journal", []],
     ["no construct", [spawn(1, 1)]],
     ["construct not first", [{ ...construct(), n: 2 }]],
@@ -177,9 +182,10 @@ it("rejects journals that cannot prove every launch and terminal state", () => {
     [
       "interleaved launches",
       [construct(), spawn(2, 1), construct(other), exit(3, 1)],
+      [run, other],
     ],
     ["construct without test run", [{ n: 1, event: "construct", run }]],
   ];
-  for (const [name, entries] of cases)
-    expect(summarizeOwnedChildren(entries), name).toBeUndefined();
+  for (const [name, entries, launchIds] of cases)
+    expect(summarize(entries, launchIds), name).toBeUndefined();
 });

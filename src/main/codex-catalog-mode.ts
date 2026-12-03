@@ -1,6 +1,8 @@
 /**
- * Main-process Codex catalog wiring decisions (P3). Pure or metadata-only
- * helpers, kept out of main.ts so they can be tested without Electron.
+ * Main-process Codex catalog wiring (P3), testable without Electron. The
+ * selector is pure; planning reads the local test records and construct
+ * inputs and claims a launch on disk. The synthetic launcher writes its
+ * owned-child journal.
  *
  * Responsibility and boundaries:
  * - Decide which of three constructs this launch may build:
@@ -20,8 +22,9 @@
  *   argument naming the absolute userData main actually uses, exactly one
  *   construct (synthetic: one fixture flag; G3: one sample flag plus one
  *   SHA-256 flag), and exactly one run and one launch identifier. Any doubt
- *   yields "off". Nothing here accepts a profile, command, script or binary
- *   from the renderer, IPC, the fixture or the sample file.
+ *   yields "off". The fixture may name the synthetic paths described below.
+ *   Renderer, IPC, fixture and sample cannot choose a real profile, command
+ *   or executable code.
  * - Per-run test-instance binding, shared by both constructs (review I4):
  *   before any adapter exists, verifyCodexTestRun checks that the area (the
  *   userData's parent) and the userData are owner-only (0700) canonical real
@@ -34,10 +37,10 @@
  *   run and each launch in it; it is not a read authorization, never part of
  *   the G3 sample, does not replace the native consent, and does not defend
  *   against another process of the same user forging the record.
- * - Synthetic inputs: the 0600 fixture names only the synthetic home and the
- *   simulated executable (a plain file whose size the faked component
- *   records; it is never executed). The code that runs is not named by any
- *   input: main reads the repository's frozen helper source, requires its
+ * - Synthetic inputs: the 0600 fixture names the synthetic home, simulated
+ *   app root and simulated executable. The executable is a plain file whose
+ *   size the faked component records. To choose executable code, main reads
+ *   the repository's frozen helper source, requires its
  *   pinned SHA-256 and hands those exact bytes to Node with -e, so replacing
  *   the file afterwards changes nothing that runs. Main does read these
  *   files (fixture, run record, helper source, sample); it never reads the
@@ -47,9 +50,9 @@
  *   (the parent's real `exit`, or spawn-error only when no PID ever existed),
  *   numbered without gaps. Its listener is attached before the client's, so
  *   the line is written before the client can release admission. A failed
- *   journal write is counted (visible through the test marker) and leaves a
- *   ".failed" sentinel next to the journal; it never crashes main, so owned
- *   children are still reclaimed, but the acceptance must fail.
+ *   journal write is counted in the live health snapshot and a ".failed"
+ *   sentinel is attempted beside the journal. Failure does not interrupt
+ *   the existing cleanup path, and the acceptance requires exit evidence.
  * - The consent wording for the Codex-only native sheet lives here so the
  *   approved disclosures can be asserted word by word.
  * - closeOwnedCatalogProcesses composes the existing two-utility barrier with
@@ -317,8 +320,9 @@ function sameIdentity(
 
 /**
  * The shared per-run gate (see the header). Called by planCodexConstruct
- * before anything else is read for either enabled construct. Claiming the
- * launch is the last step, so a refused launch leaves no marker.
+ * before fixture, helper or sample reads. The last step is exclusive creation
+ * and writing of the claim marker. A failed marker write may leave the created
+ * file, and later construct validation can refuse a launch already claimed.
  */
 export async function verifyCodexTestRun(mode: EnabledMode): Promise<boolean> {
   const { area, userData, runId, launchId } = mode;
