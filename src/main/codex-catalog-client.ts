@@ -42,6 +42,19 @@
  * - Before every launch and after every page the component, profile and
  *   existing state file identities are re-checked; a difference stops
  *   publication and the helper (scope-unverified / endpoint-unavailable).
+ * - Launch cancellation: after every await, and immediately before each
+ *   spawn, the launch re-checks that it is still the reserved launch of a
+ *   live session in an open client; otherwise it starts no process. A check
+ *   that already runs is reclaimed through its own exit barrier.
+ * - The startup-config check counts as finished only when its process has
+ *   exited AND both stdout and stderr have ended (any order), within one
+ *   time limit; only then is its single line projected. Trailing data, late
+ *   stderr over budget, a stream error or pipes that never end fail closed
+ *   and no server starts. Closed pipes alone never count as an exit.
+ * - Publication: a parsed page is returned only if, after the final identity
+ *   recheck, the same helper is still the ready reader of the same live
+ *   session in an open client. Otherwise the page is dropped and the reason
+ *   the helper was sealed (e.g. source-error for configWarning) is returned.
  * - The private cwd and TMPDIR are fresh 0700 directories under the trusted
  *   work root, outside the profile; they are removed only while still empty.
  */
@@ -92,6 +105,13 @@ import type { Result } from "../shared/contracts.js";
 /** Total stderr allowed per owned process; contents are never kept. */
 const maxStderrBytes = 1024 * 1024;
 
+/** The subset of a child's readable stream this client relies on. */
+export interface CodexStream {
+  on(event: "data", listener: (chunk: Buffer) => void): unknown;
+  on(event: "end", listener: () => void): unknown;
+  on(event: "error", listener: (error: unknown) => void): unknown;
+}
+
 /** The subset of ChildProcess this client relies on. */
 export interface CodexChild {
   readonly pid?: number;
@@ -100,12 +120,8 @@ export interface CodexChild {
     end(): unknown;
     on(event: "error", listener: (error: unknown) => void): unknown;
   } | null;
-  readonly stdout: {
-    on(event: "data", listener: (chunk: Buffer) => void): unknown;
-  } | null;
-  readonly stderr: {
-    on(event: "data", listener: (chunk: Buffer) => void): unknown;
-  } | null;
+  readonly stdout: CodexStream | null;
+  readonly stderr: CodexStream | null;
   on(
     event: "exit",
     listener: (code: number | null, signal: string | null) => void,
@@ -295,6 +311,68 @@ class OwnedProcess {
   }
 }
 
+/**
+ * Bounded capture of the startup-config process output. stdout is kept (at
+ * most 256 KiB) for the single-line projection; stderr is only counted (at
+ * most 1 MiB) and never kept. Overflow, a stream error or a missing stream
+ * marks the capture failed and starts the owned barrier.
+ */
+class DiagnosticOutput {
+  readonly #chunks: Buffer[] = [];
+  #stdoutBytes = 0;
+  #stderrBytes = 0;
+  #ended = 0;
+  #failed = false;
+  #listener?: () => void;
+
+  constructor(owned: OwnedProcess) {
+    const { stdout, stderr } = owned.child;
+    if (!stdout || !stderr) {
+      this.#failed = true;
+      return;
+    }
+    const fail = () => {
+      this.#failed = true;
+      void owned.stop();
+      this.#listener?.();
+    };
+    const ended = () => {
+      this.#ended++;
+      this.#listener?.();
+    };
+    stdout.on("data", (chunk) => {
+      this.#stdoutBytes += chunk.length;
+      if (this.#stdoutBytes > MAX_STARTUP_CONFIG_BYTES) fail();
+      else this.#chunks.push(Buffer.from(chunk));
+    });
+    stderr.on("data", (chunk) => {
+      this.#stderrBytes += chunk.length;
+      if (this.#stderrBytes > maxStderrBytes) fail();
+    });
+    stdout.on("end", ended);
+    stderr.on("end", ended);
+    stdout.on("error", fail);
+    stderr.on("error", fail);
+  }
+
+  /** Both streams reached their end within budget. */
+  get complete(): boolean {
+    return !this.#failed && this.#ended === 2;
+  }
+
+  get failed(): boolean {
+    return this.#failed;
+  }
+
+  onChange(listener: (() => void) | undefined): void {
+    this.#listener = listener;
+  }
+
+  stdout(): Buffer {
+    return Buffer.concat(this.#chunks);
+  }
+}
+
 type Outcome =
   { ok: true; result: unknown } | { ok: false; reason: CatalogFailureReason };
 
@@ -310,6 +388,8 @@ interface LaunchRecord {
  */
 class CodexHelper {
   state: "starting" | "ready" | "stopping" = "starting";
+  /** Why the helper was sealed; set once by terminate(). */
+  endReason?: CatalogFailureReason;
   #inflight?: {
     id: number;
     frames: number;
@@ -407,6 +487,7 @@ class CodexHelper {
     if (this.state === "stopping") return;
     const wasReady = this.state === "ready";
     this.state = "stopping";
+    this.endReason = reason;
     clearTimeout(this.#idle);
     clearTimeout(this.#lifetime);
     this.#pending = [];
@@ -645,6 +726,18 @@ export class CodexCatalogClient {
       helper.terminate("scope-unverified", false);
       return failure("scope-unverified");
     }
+    // Publication point. The recheck above awaited, so a configWarning, exit,
+    // timeout, session abort or close may have sealed this reader in between
+    // (an idle failure is then already reported to the lost-session listener).
+    // Return the parsed page only if the same helper is still the live,
+    // ready reader of this exact open session; nothing awaits after this.
+    if (
+      helper.state !== "ready" ||
+      this.#helper !== helper ||
+      session.aborted ||
+      this.#closed
+    )
+      return failure(helper.endReason ?? "service-unavailable");
     return { ok: true, value: page };
   }
 
@@ -823,18 +916,62 @@ export class CodexCatalogClient {
     return owned;
   }
 
+  /**
+   * The startup-config check is complete only when its process has really
+   * exited AND both standard streams have ended, so no trailing line or late
+   * stderr can be missed. Resolves false on a stream error or overflow, on
+   * cancellation (close or session abort), or when the whole check exceeds
+   * its time limit: an exit with pipes that never end cannot hang the launch.
+   * Closed pipes or kill() results are never taken as an exit.
+   */
+  #diagnosticComplete(
+    preflight: OwnedProcess,
+    output: DiagnosticOutput,
+    session: AbortSignal,
+  ): Promise<boolean> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(limit);
+        session.removeEventListener("abort", check);
+        output.onChange(undefined);
+        resolve(value);
+      };
+      const check = () => {
+        if (output.failed || session.aborted || this.#closed) finish(false);
+        else if (preflight.exited && output.complete) finish(true);
+      };
+      const limit = timer(this.#timeouts.preflight, () => finish(false));
+      session.addEventListener("abort", check);
+      output.onChange(check);
+      void preflight.waitExit(this.#timeouts.preflight).then(check);
+      check();
+    });
+  }
+
   /** Startup-config check, then server and initialize, strictly in order. */
   async #launch(
     scope: CodexBoundScope,
     session: AbortSignal,
   ): Promise<Result<CodexHelper>> {
+    // Every await below can overlap close() or the session aborting. Before
+    // each spawn (and after each await) the launch re-checks that it is still
+    // the exact reserved, live, open launch; otherwise it creates nothing.
+    const cancelled = () =>
+      this.#closed || session.aborted || this.#launching !== session;
     const inspected = await this.#inspect(scope);
     if (!inspected.ok) return failure(inspected.reason);
-    if (this.#closed || session.aborted) return failure("service-unavailable");
+    if (cancelled()) return failure("service-unavailable");
     const record = inspected.record;
     const codexHome = record.profile.configRoot;
     const dirs = await this.#directories(codexHome);
     if (!dirs) return failure("scope-unverified");
+    if (cancelled()) {
+      this.#cleanup(dirs);
+      return failure("service-unavailable");
+    }
     const env = codexHelperEnv({
       home: dirname(codexHome),
       codexHome,
@@ -842,9 +979,6 @@ export class CodexCatalogClient {
     });
 
     // 1. Strict startup-config check (its own process, its own exit).
-    const stdout: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
     const preflight = this.#own(
       codexPreflightArgv(codexHome),
       dirs,
@@ -855,36 +989,24 @@ export class CodexCatalogClient {
       this.#cleanup(dirs);
       return failure("endpoint-unavailable");
     }
-    preflight.child.stdout?.on("data", (chunk) => {
-      stdoutBytes += chunk.length;
-      if (stdoutBytes <= MAX_STARTUP_CONFIG_BYTES)
-        stdout.push(Buffer.from(chunk));
-      else void preflight.stop();
-    });
-    preflight.child.stderr?.on("data", (chunk) => {
-      stderrBytes += chunk.length;
-      if (stderrBytes > maxStderrBytes) void preflight.stop();
-    });
-    const abortPreflight = () => void preflight.stop();
-    session.addEventListener("abort", abortPreflight, { once: true });
-    const finished = await preflight.waitExit(this.#timeouts.preflight);
-    const stopped = finished || (await preflight.stop());
-    session.removeEventListener("abort", abortPreflight);
-    // Without an exit event the handle keeps admission closed (unconfirmed).
-    if (!stopped) return failure("scope-unverified");
+    const output = new DiagnosticOutput(preflight);
+    const complete = await this.#diagnosticComplete(preflight, output, session);
+    if (!complete) {
+      // Reclaim through the owned handle's own barrier. Without an exit event
+      // the handle stays as the active, unconfirmed process (admission closed).
+      const stopped = await preflight.stop();
+      if (stopped) this.#cleanup(dirs);
+      return failure(cancelled() ? "service-unavailable" : "scope-unverified");
+    }
     const exit = preflight.exitCode;
     const projection =
-      finished &&
-      exit?.code === 0 &&
-      exit.signal === null &&
-      stdoutBytes <= MAX_STARTUP_CONFIG_BYTES &&
-      stderrBytes <= maxStderrBytes
-        ? projectStartupConfig(Buffer.concat(stdout), {
+      exit?.code === 0 && exit.signal === null
+        ? projectStartupConfig(output.stdout(), {
             version: this.#component.version,
             sqliteHome: codexHome,
           })
         : ({ ok: false } as const);
-    if (this.#closed || session.aborted) {
+    if (cancelled()) {
       this.#cleanup(dirs);
       return failure("service-unavailable");
     }
@@ -898,7 +1020,7 @@ export class CodexCatalogClient {
       this.#cleanup(dirs);
       return failure(this.#active ? "service-unavailable" : "scope-unverified");
     }
-    if (this.#closed || session.aborted) {
+    if (cancelled()) {
       this.#cleanup(dirs);
       return failure("service-unavailable");
     }

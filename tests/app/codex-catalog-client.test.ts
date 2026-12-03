@@ -22,7 +22,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -82,6 +82,8 @@ interface WorldOptions {
   enabled?: boolean;
   environment?: object;
   spawn?: ConstructorParameters<typeof CodexCatalogClient>[0]["spawn"];
+  /** Runs before each metadata lookup; tests use it to pause at a step. */
+  beforeLstat?: (path: string) => Promise<void> | void;
 }
 
 async function world(options: WorldOptions = {}) {
@@ -123,8 +125,9 @@ async function world(options: WorldOptions = {}) {
   const real = createCodexSystem();
   const system = {
     ...real,
-    lstat: (path: string) => {
+    lstat: async (path: string) => {
       gate.lstats++;
+      await options.beforeLstat?.(path);
       return real.lstat(path);
     },
     sha256: async () => gate.digest,
@@ -1060,5 +1063,320 @@ describe("through the real bridge", () => {
     await exited(w.children[1]!);
     expect(notices).toEqual([]);
     expect(w.lost).toEqual([]);
+  });
+});
+
+/**
+ * A scripted child for timing races that a real process cannot stage
+ * deterministically. Streams and the exit event are driven by the test.
+ */
+class StubChild extends EventEmitter {
+  readonly pid = 490_123;
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  readonly signals: string[] = [];
+  readonly stdin: Writable;
+  constructor(onFrame: (frame: Record<string, unknown>) => void = () => {}) {
+    super();
+    this.stdin = new Writable({
+      write: (chunk, _encoding, callback) => {
+        for (const line of chunk.toString("utf8").split("\n").filter(Boolean))
+          onFrame(JSON.parse(line) as Record<string, unknown>);
+        callback();
+      },
+    });
+  }
+  line(value: unknown) {
+    this.stdout.write(`${JSON.stringify(value)}\n`);
+  }
+  /** A complete diagnostic: one line, both streams ended, then exit. */
+  finish(text: string, code = 0) {
+    this.stdout.end(text);
+    this.stderr.end();
+    this.emit("exit", code, null);
+  }
+  /** Exit when stdin is closed, like the real server on EOF. */
+  exitOnEof() {
+    this.stdin.once("finish", () =>
+      queueMicrotask(() => this.emit("exit", 0, null)),
+    );
+    return this;
+  }
+  kill(signal: string) {
+    this.signals.push(signal);
+    return true;
+  }
+}
+
+const readyStartup = `${JSON.stringify({ appServerVersion: version, configRequirements: { requirements: null } })}\n`;
+
+/** A spawn that answers like the pinned binary, with hooks per process. */
+function stubSpawn(hooks: {
+  preflight?: (child: StubChild) => void;
+  server?: (
+    child: StubChild,
+    frame: Record<string, unknown>,
+    env: Record<string, string>,
+  ) => void;
+  launched?: string[];
+}) {
+  return (
+    _file: string,
+    args: readonly string[],
+    options: { cwd: string; env: Record<string, string> },
+  ) => {
+    if (args.includes("--print-startup-config")) {
+      hooks.launched?.push("preflight");
+      const child = new StubChild().exitOnEof();
+      queueMicrotask(() =>
+        hooks.preflight ? hooks.preflight(child) : child.finish(readyStartup),
+      );
+      return child as unknown as CodexChild;
+    }
+    hooks.launched?.push("server");
+    const child: StubChild = new StubChild((frame) => {
+      if (hooks.server) return hooks.server(child, frame, options.env);
+      if (frame.method === "initialize")
+        child.line({
+          id: frame.id,
+          result: {
+            codexHome: options.env.CODEX_HOME,
+            platformFamily: "unix",
+            platformOs: "macos",
+            userAgent: `fake/${version}`,
+          },
+        });
+      if (frame.method === "thread/list")
+        child.line({ id: frame.id, result: { data: [], nextCursor: "c1" } });
+    }).exitOnEof();
+    return child as unknown as CodexChild;
+  };
+}
+
+describe("cancellation and publication races (P2 R1)", () => {
+  for (const action of ["close", "abort"] as const) {
+    for (const step of ["state-check", "directory-check"] as const) {
+      it(`spawns nothing after ${action} during the ${step} (QA-01)`, async () => {
+        const launched: string[] = [];
+        const entered = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        let armed = false;
+        const w = await world({
+          spawn: stubSpawn({ launched }),
+          beforeLstat: async (path) => {
+            // state-check: the scope inspection; directory-check: the work root.
+            const hit =
+              step === "state-check"
+                ? path.endsWith("/state_5.sqlite")
+                : path.endsWith("/work");
+            if (armed && hit) {
+              armed = false;
+              entered.resolve();
+              await resume.promise;
+            }
+          },
+        });
+        const scope = await w.scope();
+        const session = new AbortController();
+        armed = true;
+        const pending = w.page(scope, session.signal);
+        await entered.promise;
+        if (action === "close")
+          expect(await w.client.close()).toEqual({ exitObserved: true });
+        else session.abort();
+        resume.resolve();
+        expect((await pending).ok).toBe(false);
+        expect(launched).toEqual([]);
+        expect(w.spawns).toEqual([]);
+      });
+    }
+  }
+
+  it("spawns nothing when closed while waiting for the previous reader to exit (QA-01)", async () => {
+    const launched: string[] = [];
+    let first: StubChild | undefined;
+    const w = await world({
+      spawn: (file, args, options) => {
+        const child = stubSpawn({ launched })(file, args, options);
+        if (!args.includes("--print-startup-config") && !first) {
+          first = child as unknown as StubChild;
+          // This reader ignores EOF so the next session must wait on it.
+          first.stdin.removeAllListeners("finish");
+        }
+        return child;
+      },
+      timeouts: { eof: 200, term: 2_000 },
+    });
+    const a = new AbortController();
+    expect((await w.page(await w.scope(), a.signal)).ok).toBe(true);
+    const other = join(w.root, "other-project");
+    await mkdir(other);
+    const scopeB = await w.scope(other);
+    a.abort();
+    const waiting = w.page(scopeB, new AbortController().signal);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const closing = w.client.close();
+    first!.emit("exit", null, "SIGTERM");
+    expect(await closing).toEqual({ exitObserved: true });
+    expect((await waiting).ok).toBe(false);
+    expect(launched).toEqual(["preflight", "server"]);
+  });
+
+  it("reclaims an aborted running preflight through its own exit barrier (QA-01)", async () => {
+    const launched: string[] = [];
+    let held: StubChild | undefined;
+    const w = await world({
+      spawn: stubSpawn({
+        launched,
+        preflight: (child) => {
+          if (!held)
+            held = child; // first preflight never answers; exits on EOF
+          else child.finish(readyStartup);
+        },
+      }),
+    });
+    const scope = await w.scope();
+    const session = new AbortController();
+    const pending = w.page(scope, session.signal);
+    await expect.poll(() => launched.length).toBe(1);
+    session.abort();
+    expect((await pending).ok).toBe(false);
+    expect(held!.signals).toEqual([]);
+    // The slot was released by the real exit, so a new session may launch.
+    expect((await w.page(scope, new AbortController().signal)).ok).toBe(true);
+    expect(launched).toEqual(["preflight", "preflight", "server"]);
+  });
+
+  for (const event of ["config-warning", "abort", "exit"] as const) {
+    it(`returns no parsed rows after a ${event} during the final identity recheck (QA-02)`, async () => {
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      let blocking = false;
+      let server: StubChild | undefined;
+      const w = await world({
+        spawn: stubSpawn({
+          server: (child, frame, env) => {
+            server = child;
+            if (frame.method === "initialize")
+              child.line({
+                id: frame.id,
+                result: {
+                  codexHome: env.CODEX_HOME,
+                  platformFamily: "unix",
+                  platformOs: "macos",
+                  userAgent: `fake/${version}`,
+                },
+              });
+            if (frame.method === "thread/list") {
+              blocking = true;
+              child.line({
+                id: frame.id,
+                result: { data: [thread(idA, w.project)], nextCursor: null },
+              });
+            }
+          },
+        }),
+        beforeLstat: async (path) => {
+          if (blocking && path === w.component.appRoot) {
+            blocking = false;
+            entered.resolve();
+            await resume.promise;
+          }
+        },
+      });
+      const session = new AbortController();
+      const pending = w.page(await w.scope(), session.signal);
+      await entered.promise;
+      if (event === "config-warning")
+        server!.line({ method: "configWarning", params: { summary: secret } });
+      if (event === "abort") session.abort();
+      if (event === "exit") server!.emit("exit", 9, null);
+      await new Promise((resolve) => setImmediate(resolve));
+      if (event === "config-warning")
+        expect(w.lost).toEqual([
+          { session: session.signal, reason: "source-error" },
+        ]);
+      resume.resolve();
+      const answer = await pending;
+      expect(answer.ok).toBe(false);
+      expect(JSON.stringify(answer)).not.toContain(secret);
+      expect(JSON.stringify(answer)).not.toContain(idA);
+    });
+  }
+
+  it("still returns a normal page when nothing happens during the recheck (QA-02)", async () => {
+    const w = await world({ spawn: stubSpawn({}) });
+    expect(
+      (await w.page(await w.scope(), new AbortController().signal)).ok,
+    ).toBe(true);
+  });
+
+  const trailing: Array<[string, (child: StubChild) => void]> = [
+    [
+      "a second line after exit",
+      (child) => {
+        child.stdout.write(readyStartup);
+        child.emit("exit", 0, null);
+        setTimeout(() => {
+          child.stdout.end("{}\n");
+          child.stderr.end();
+        }, 20);
+      },
+    ],
+    [
+      "late stderr over budget after exit",
+      (child) => {
+        child.stdout.end(readyStartup);
+        child.emit("exit", 0, null);
+        setTimeout(() => child.stderr.end("e".repeat(1024 * 1024 + 1)), 20);
+      },
+    ],
+    [
+      "pipes that never end",
+      (child) => {
+        child.stdout.write(readyStartup);
+        child.emit("exit", 0, null);
+      },
+    ],
+  ];
+  for (const [name, behave] of trailing) {
+    it(`starts no server for ${name} (QA-03)`, async () => {
+      const launched: string[] = [];
+      const w = await world({
+        spawn: stubSpawn({ launched, preflight: behave }),
+        timeouts: { preflight: 300 },
+      });
+      const started = Date.now();
+      const answer = await w.page(
+        await w.scope(),
+        new AbortController().signal,
+      );
+      expect(answer).toMatchObject({
+        ok: false,
+        error: { reason: "scope-unverified" },
+      });
+      expect(launched).toEqual(["preflight"]);
+      expect(Date.now() - started).toBeLessThan(2_000);
+    });
+  }
+
+  it("waits for both streams to finish after exit before trusting the line (QA-03)", async () => {
+    const launched: string[] = [];
+    const w = await world({
+      spawn: stubSpawn({
+        launched,
+        preflight: (child) => {
+          child.emit("exit", 0, null);
+          setTimeout(() => {
+            child.stdout.end(readyStartup);
+            child.stderr.end();
+          }, 20);
+        },
+      }),
+    });
+    expect(
+      (await w.page(await w.scope(), new AbortController().signal)).ok,
+    ).toBe(true);
+    expect(launched).toEqual(["preflight", "server"]);
   });
 });

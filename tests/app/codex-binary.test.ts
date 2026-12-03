@@ -295,6 +295,88 @@ describe("identity gate", () => {
     }
   });
 
+  it("stays unknown unless every sampled comm proves it is or is not the target (R1-B1)", async () => {
+    const ctimeSeconds = 1_700_000_000;
+    const launchd = {
+      pid: 1,
+      startedAtSeconds: 1_600_000_000,
+      comm: "/sbin/launchd",
+    };
+    const guard = async (processes: ProcessSample[] | null) => {
+      const f = fakeSystem();
+      f.state.processes = processes;
+      return new CodexComponentGate(f.system, component).verify();
+    };
+    // Independent review counterexample: one unrelated absolute path must not
+    // make a bare "codex" sample count as "no target".
+    expect(
+      await guard([
+        launchd,
+        { pid: 7, startedAtSeconds: 1_600_000_000, comm: "codex" },
+      ]),
+    ).toMatchObject({ ok: true, oldImageGuard: "unknown" });
+    for (const comm of [
+      "codex",
+      "MacOS/codex",
+      "./codex",
+      "(codex)",
+      "kernel_task",
+      // A proper prefix of the target path may be a truncated target.
+      "/Fake/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Con",
+      "/Fake/ChatGPT.app",
+    ]) {
+      expect(
+        await guard([
+          launchd,
+          { pid: 9, startedAtSeconds: ctimeSeconds + 50, comm },
+        ]),
+        comm,
+      ).toMatchObject({ ok: true, oldImageGuard: "unknown" });
+    }
+    expect(
+      await guard([
+        { pid: 2, startedAtSeconds: 1, comm: "launchd" },
+        { pid: 3, startedAtSeconds: 1, comm: "codex" },
+      ]),
+    ).toMatchObject({ ok: true, oldImageGuard: "unknown" });
+    // Only absolute, non-prefix paths prove "not the target".
+    expect(
+      await guard([
+        launchd,
+        { pid: 4, startedAtSeconds: 1, comm: "/Fake/Other.app/codex" },
+      ]),
+    ).toMatchObject({ ok: true, oldImageGuard: "clear" });
+    // A definite old image is still rejected even next to unprovable samples.
+    expect(
+      await guard([
+        {
+          pid: 5,
+          startedAtSeconds: ctimeSeconds - 1,
+          comm: component.executable,
+        },
+        { pid: 6, startedAtSeconds: 1, comm: "codex" },
+      ]),
+    ).toMatchObject({ ok: false, detail: "old-image" });
+    expect(
+      await guard([
+        launchd,
+        {
+          pid: 5,
+          startedAtSeconds: ctimeSeconds + 1,
+          comm: component.executable,
+        },
+      ]),
+    ).toMatchObject({ ok: true, oldImageGuard: "clear" });
+    expect(await guard([])).toMatchObject({
+      ok: true,
+      oldImageGuard: "unknown",
+    });
+    expect(await guard(null)).toMatchObject({
+      ok: true,
+      oldImageGuard: "unknown",
+    });
+  });
+
   it("checks for an unchanged identity from metadata alone", async () => {
     const f = fakeSystem();
     const gate = new CodexComponentGate(f.system, component);

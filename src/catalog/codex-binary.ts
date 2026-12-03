@@ -25,10 +25,15 @@
  * - The old-image guard compares the start time of running processes whose
  *   ps `comm` is the fixed path against the executable's ctime. A process that
  *   started at or before the ctime second may still run an older image and
- *   fails the gate. This is a conservative rejection only; lstart/ctime are
- *   not a vnode identity proof. If processes cannot be sampled, or `comm`
- *   carries no absolute paths, the guard is "unknown" and callers must keep
- *   the real profile closed. ps arguments (`args`) are never read.
+ *   fails the gate ("stale"). This is a conservative rejection only;
+ *   lstart/ctime are not a vnode identity proof. "clear" additionally needs
+ *   every other sample to prove it is NOT the target: only an absolute comm
+ *   that is neither a prefix of the target path (ps may truncate) nor an
+ *   extension of it does. A bare name ("codex"), a relative or bracketed name,
+ *   a possibly truncated path, an empty sample or a failed sample makes the
+ *   guard "unknown", and callers must keep the real profile closed. Whether
+ *   the platform's ps actually reports full paths is not assumed here; it
+ *   needs separate metadata evidence. ps arguments (`args`) are never read.
  * - All identity failures map to the public reason endpoint-unavailable; the
  *   internal detail is kept for tests and diagnostics only.
  */
@@ -221,19 +226,31 @@ export class CodexComponentGate {
     }
   }
 
+  /**
+   * "stale" if any exact-path sample may run an older image; otherwise
+   * "unknown" unless every remaining sample provably names another file. A
+   * definite stale match takes precedence over unprovable samples.
+   */
   async #oldImageGuard(
     ctimeNs: bigint,
   ): Promise<"clear" | "unknown" | "stale"> {
     const samples = await this.system.processes();
-    if (!samples || !samples.some(({ comm }) => comm.startsWith("/")))
-      return "unknown";
+    if (!samples || samples.length === 0) return "unknown";
+    const target = this.component.executable;
     const ctimeSeconds = Number(ctimeNs / 1_000_000_000n);
-    return samples.some(
-      ({ comm, startedAtSeconds }) =>
-        comm === this.component.executable && startedAtSeconds <= ctimeSeconds,
-    )
-      ? "stale"
-      : "clear";
+    let unprovable = false;
+    for (const { comm, startedAtSeconds } of samples) {
+      if (comm === target) {
+        if (startedAtSeconds <= ctimeSeconds) return "stale";
+        continue;
+      }
+      const otherFile =
+        comm.startsWith("/") &&
+        !target.startsWith(comm) &&
+        !comm.startsWith(target);
+      if (!otherFile) unprovable = true;
+    }
+    return unprovable ? "unknown" : "clear";
   }
 }
 
