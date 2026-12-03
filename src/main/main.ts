@@ -15,6 +15,11 @@ import {
 import { mkdir } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { methods, WorkbenchBridge } from "./bridge.js";
+import {
+  ClaudeCatalogClient,
+  closeCatalogUtilities,
+} from "./claude-catalog-client.js";
+import { createClaudeSourceAdapter } from "./catalog-ports.js";
 import { CoordinatorClient } from "./coordinator-client.js";
 import { DirectoryLeases } from "./directories.js";
 import { loadRendererResources } from "./resources.js";
@@ -35,7 +40,19 @@ const testHidden =
   testUserData !== undefined &&
   process.argv.includes("--workbench-test-hidden");
 let coordinator: CoordinatorClient | undefined;
+// One reader for the full main lifetime. Neither a reload nor closing the last
+// window can retire its unconfirmed-exit barrier or select a new worker.
+const claudeCatalog = new ClaudeCatalogClient((env) =>
+  utilityProcess.fork(join(__dirname, "../catalog/claude-worker.cjs"), [], {
+    cwd: __dirname,
+    env,
+    stdio: "ignore",
+    serviceName: "Agent Workbench local catalog",
+  }),
+);
+let sealCatalog: (() => void) | undefined;
 let shuttingDown = false;
+let closingUtilities = false;
 let shutdownComplete = false;
 
 function configureStorage(): void {
@@ -49,24 +66,63 @@ function configureStorage(): void {
 
 function lockWindow(window: BrowserWindow, bridge: WorkbenchBridge): void {
   const contents = window.webContents;
-  bridge.addWindow(contents, async () => {
-    if (window.isDestroyed()) return null;
-    const result = await dialog.showOpenDialog(window, {
-      title: "选择项目文件夹",
-      properties: ["openDirectory"],
-    });
-    return result.canceled ? null : (result.filePaths[0] ?? null);
-  });
+  let confirmingCatalog = false;
+  const registerDocument = () =>
+    bridge.addWindow(
+      contents,
+      async () => {
+        if (window.isDestroyed()) return null;
+        const result = await dialog.showOpenDialog(window, {
+          title: "选择项目文件夹",
+          properties: ["openDirectory"],
+        });
+        return result.canceled ? null : (result.filePaths[0] ?? null);
+      },
+      {
+        isLive: () => !window.isDestroyed() && !contents.isDestroyed(),
+        async confirmRead(scope) {
+          if (confirmingCatalog || window.isDestroyed()) return "cancelled";
+          confirmingCatalog = true;
+          try {
+            // Bind the sheet to the original BrowserWindow. The main process
+            // supplies the exact verified directory and default profile.
+            const answer = await dialog.showMessageBox(window, {
+              type: "question",
+              title: "允许读取 Claude Code 根会话",
+              message: "允许 Claude Code SDK 读取此项目的根会话？",
+              detail: [
+                `项目目录：${scope.directoryIdentity.canonicalPath}`,
+                `本机默认 Claude 历史目录：${scope.sourceInstance.configRoot}`,
+                "SDK 按默认历史目录和项目分类读取，过程中可能短暂读取对话片段。路径编码同名、共享或迁移历史可能落入同一项目分类；此授权基于 SDK 分类。",
+                "工作台只显示根会话的短 ID、更新时间和归档状态。这些信息留在本机，不转给其他供应商。",
+                "在其他 App 输入密码或密钥前，请先在会话页撤回读取权限。",
+              ].join("\n\n"),
+              buttons: ["取消", "允许读取根会话"],
+              defaultId: 0,
+              cancelId: 0,
+            });
+            return answer.response === 1 ? "approved" : "cancelled";
+          } finally {
+            confirmingCatalog = false;
+          }
+        },
+        sendInvalidation: (notice) =>
+          contents.mainFrame.send("workbench:catalog-invalidated", notice),
+      },
+    );
   contents.setWindowOpenHandler(() => ({ action: "deny" }));
   contents.on("will-attach-webview", (event) => event.preventDefault());
   contents.on("will-redirect", (event) => event.preventDefault());
   contents.on("will-navigate", (event) => event.preventDefault());
   contents.on("will-frame-navigate", (event) => event.preventDefault());
   contents.on("did-start-navigation", (event) => {
+    // Do not admit the outgoing page into the new owner while a reload is
+    // provisional. Register a fresh owner only after the main frame commits.
     if (event.isMainFrame && !event.isSameDocument)
-      bridge.reloadWindow(contents);
+      bridge.removeWindow(contents);
   });
-  contents.on("render-process-gone", () => bridge.reloadWindow(contents));
+  contents.on("did-navigate", registerDocument);
+  contents.on("render-process-gone", () => bridge.removeWindow(contents));
   contents.once("destroyed", () => bridge.removeWindow(contents));
 }
 
@@ -91,6 +147,26 @@ function createWindow(bridge: WorkbenchBridge, entryURL: string): void {
     },
   });
   lockWindow(window, bridge);
+  if (testUserData !== undefined && isAbsolute(testUserData)) {
+    // testUserData is parsed only for unpackaged NODE_ENV=test launches.
+    // Bind this lookup to the specific window we just created. Reopening
+    // replaces the closure, and a retained reference to an old window
+    // remains ineligible. Nothing is registered on the renderer's IPC.
+    const contents = window.webContents;
+    Object.defineProperty(app, "matchCatalogRoot", {
+      configurable: true,
+      value(viewId: unknown, source: unknown, expectedUuid: unknown) {
+        return window.isDestroyed() || contents.isDestroyed()
+          ? { matched: false, count: 0 }
+          : bridge.matchCatalogRootForTest(
+              contents,
+              viewId,
+              source,
+              expectedUuid,
+            );
+      },
+    });
+  }
   void window.loadURL(entryURL).catch(() => {
     if (!window.isDestroyed())
       dialog.showErrorBox(
@@ -157,7 +233,15 @@ async function start(): Promise<void> {
     coordinator,
     new DirectoryLeases(),
     publication.entryURL,
+    {
+      sourceAdapter:
+        process.platform === "darwin"
+          ? createClaudeSourceAdapter(claudeCatalog)
+          : undefined,
+    },
   );
+  sealCatalog = () => bridge.stopCatalog();
+  coordinator.onUnavailable(() => bridge.stopCatalog());
   for (const method of methods) {
     ipcMain.handle(`workbench:${method}`, (event, ...args: unknown[]) =>
       bridge.invoke(method, event, ...args),
@@ -221,30 +305,31 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform !== "darwin") app.quit();
   });
   app.on("before-quit", (event) => {
-    if (shutdownComplete || !coordinator) {
-      shuttingDown = true;
-      return;
-    }
-    event.preventDefault();
-    if (shuttingDown) return;
+    // Close document/owner admission synchronously before waiting on either
+    // process. Retrying Quit may reclaim the same handle, never reopen the app.
     shuttingDown = true;
-    void coordinator.close().then(({ exitObserved }) => {
-      if (exitObserved) {
-        shutdownComplete = true;
-        app.quit();
-      } else {
-        // Retain the single-instance lock while the old utility may still own
-        // the database. A later Quit only retries cleanup of that same handle.
-        shuttingDown = false;
-        console.warn(
-          "[workbench] SERVICE_UNAVAILABLE utility-exit-unconfirmed",
-        );
-        dialog.showErrorBox(
-          applicationName,
-          "尚未确认本地协调进程已退出。工作台保持停用，请再次退出应用以重试，完整退出后再重新打开。",
-        );
-      }
-    });
+    sealCatalog?.();
+    if (shutdownComplete || !coordinator) return;
+    event.preventDefault();
+    if (closingUtilities) return;
+    closingUtilities = true;
+    void closeCatalogUtilities(coordinator, claudeCatalog).then(
+      ({ exitObserved }) => {
+        closingUtilities = false;
+        if (exitObserved) {
+          shutdownComplete = true;
+          app.quit();
+        } else {
+          console.warn(
+            "[workbench] SERVICE_UNAVAILABLE utility-exit-unconfirmed",
+          );
+          dialog.showErrorBox(
+            applicationName,
+            "尚未确认工作台自有进程均已退出。工作台保持停用，请再次退出应用以重试，完整退出后再重新打开。",
+          );
+        }
+      },
+    );
   });
   void app
     .whenReady()

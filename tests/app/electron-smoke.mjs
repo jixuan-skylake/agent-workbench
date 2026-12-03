@@ -15,6 +15,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rename,
   rm,
   symlink,
@@ -74,6 +75,145 @@ async function exit() {
     await running.close();
     running = undefined;
   }
+}
+
+/** A complete parent install must not satisfy the child app's SDK guard. */
+async function checkNoAncestorSdk() {
+  const parent = join(area, "ancestor-sdk");
+  const appRoot = join(parent, "app");
+  await mkdir(join(appRoot, "scripts"), { recursive: true });
+  await mkdir(join(appRoot, "src/catalog"), { recursive: true });
+  await mkdir(join(appRoot, "node_modules"));
+  await symlink(join(root, "node_modules"), join(parent, "node_modules"));
+  for (const path of [
+    "package-lock.json",
+    "scripts/build-app.mjs",
+    "scripts/renderer-resources.mjs",
+    "src/catalog/claude-installation.ts",
+  ]) {
+    await copyFile(join(root, path), join(appRoot, path));
+  }
+  const manifest = JSON.parse(
+    await readFile(join(root, "package.json"), "utf8"),
+  );
+  // An independent later version guard prevents the RED candidate reaching
+  // the actual build or downloading anything in this deliberately broken app.
+  manifest.devDependencies.electron = "synthetic-mismatch";
+  await writeFile(join(appRoot, "package.json"), JSON.stringify(manifest));
+  await assert.rejects(
+    runElectron(process.execPath, [join(appRoot, "scripts/build-app.mjs")], {
+      cwd: appRoot,
+      timeout: 15_000,
+    }),
+    (error) => {
+      assert.equal(error.code, 1);
+      assert.match(
+        error.stderr,
+        /Installed Claude SDK differs from the verified catalog release/,
+      );
+      return true;
+    },
+  );
+  check("the build refuses an SDK from an ancestor installation");
+}
+
+/**
+ * The production main is loaded unchanged. A disposable launcher keeps its
+ * BrowserWindow hidden and directs normal userData away from the real account.
+ * The packaged case exercises Electron's packaged signal without creating or
+ * claiming to verify a signed installer.
+ */
+async function noOracleOutsideIsolatedMain() {
+  const fixture = join(area, "catalog-gates-app");
+  await mkdir(fixture);
+  await writeFile(join(fixture, "package.json"), '{"main":"main.cjs"}');
+  await writeFile(
+    join(fixture, "main.cjs"),
+    `
+      const Module = require("node:module");
+      const electron = require("electron");
+      const { app, BrowserWindow } = electron;
+      app.setPath("userData", process.env.WORKBENCH_FIXTURE_FALLBACK);
+      void app.dock?.hide();
+      if (process.env.WORKBENCH_FIXTURE_PACKAGED === "yes")
+        Object.defineProperty(app, "isPackaged", { value: true });
+      const hidden = new Proxy(BrowserWindow, {
+        construct(Target, [options]) {
+          return new Target({ ...options, show: false });
+        },
+      });
+      const entry = ${JSON.stringify(join(root, "dist/main/main.cjs"))};
+      const load = Module._load;
+      Module._load = function (id, parent, ...rest) {
+        if (id === "electron" && parent?.filename === entry)
+          return new Proxy(electron, {
+            get(target, key) {
+              return key === "BrowserWindow" ? hidden : Reflect.get(target, key);
+            },
+          });
+        return load.call(this, id, parent, ...rest);
+      };
+      try {
+        require(entry);
+      } finally {
+        Module._load = load;
+      }
+    `,
+  );
+  for (const [nodeEnv, explicitProfile, packaged] of [
+    ["production", false, false],
+    ["production", true, false],
+    ["test", false, false],
+    ["test", true, true],
+  ]) {
+    const base = await mkdtemp(join(area, "catalog-gate-"));
+    const fallback = join(base, "fallback");
+    const isolated = join(base, "explicit");
+    await mkdir(fallback);
+    await mkdir(isolated);
+    running = await electron.launch({
+      executablePath: electronPath,
+      args: [
+        fixture,
+        ...(explicitProfile ? [`--workbench-test-user-data=${isolated}`] : []),
+        "--workbench-test-hidden",
+      ],
+      chromiumSandbox: true,
+      cwd: fixture,
+      env: {
+        HOME: base,
+        NODE_ENV: nodeEnv,
+        WORKBENCH_FIXTURE_FALLBACK: fallback,
+        WORKBENCH_FIXTURE_PACKAGED: packaged ? "yes" : "no",
+      },
+      timeout: 20_000,
+    });
+    const page = await running.firstWindow({ timeout: 10_000 });
+    await page.waitForFunction(
+      () => document.getElementById("startup-status")?.textContent === "",
+    );
+    assert.deepEqual(
+      await running.evaluate(({ app, BrowserWindow }) => ({
+        packaged: app.isPackaged,
+        visible: BrowserWindow.getAllWindows()[0].isVisible(),
+        isolated:
+          app.getPath("userData") !== process.env.WORKBENCH_FIXTURE_FALLBACK,
+        present: "matchCatalogRoot" in app,
+        type: typeof app.matchCatalogRoot,
+      })),
+      {
+        packaged,
+        visible: false,
+        isolated: false,
+        present: false,
+        type: "undefined",
+      },
+    );
+    await exit();
+  }
+  check(
+    "noOracleOutsideIsolatedMain: app property is absent with any gate missing",
+  );
 }
 
 /** A real same-profile command reaches this app through Electron's lock. */
@@ -314,6 +454,173 @@ async function checkRuntimeDiagnostic(page) {
   );
 }
 
+/** Run the released single-page entry on a disposable, empty local profile.
+ * Only the test wrapper observes process metadata, before importing any SDK.
+ * Its three states (startup, candidate, exit) use the original utility handle.
+ * Child/socket observations are samples, not continuous monitoring.
+ */
+async function checkClaudeUtility() {
+  const profile = join(area, "empty-claude-profile");
+  const project = join(area, "empty-claude-project");
+  await mkdir(profile, { mode: 0o700 });
+  await mkdir(project, { mode: 0o700 });
+  const wrapper = join(area, "catalog-smoke.cjs");
+  await writeFile(
+    wrapper,
+    `
+    const keys = Object.keys(process.env);
+    process.parentPort.postMessage({
+      probe: true, pid: process.pid,
+      sentinelPresent: Object.hasOwn(process.env, "WORKBENCH_CATALOG_SMOKE_SENTINEL"),
+      langPresent: Object.hasOwn(process.env, "LANG"),
+      configPresent: Object.hasOwn(process.env, "CLAUDE_CONFIG_DIR"),
+      extraCount: keys.filter(key => key !== "LANG" && key !== "CLAUDE_CONFIG_DIR").length
+    });
+    require(process.argv[2]);
+  `,
+  );
+  const entry = join(root, "dist/catalog/claude-worker.cjs");
+  const id = randomUUID();
+  const observation = await running.evaluate(
+    async ({ utilityProcess }, args) => {
+      const { entry, wrapper, id, profile, project, cwd } = args;
+      const key = "WORKBENCH_CATALOG_SMOKE_SENTINEL";
+      if (Object.hasOwn(process.env, key))
+        throw Error("Test sentinel name is occupied");
+      process.env[key] = "synthetic";
+      const env = { LANG: "C", CLAUDE_CONFIG_DIR: profile };
+      let child;
+      try {
+        child = utilityProcess.fork(wrapper, [entry], {
+          cwd,
+          env,
+          stdio: "ignore",
+        });
+      } finally {
+        delete process.env[key];
+      }
+      const start = Date.now();
+      const samples = [];
+      function sample(stage) {
+        if (process.platform !== "darwin") return;
+        const { spawnSync } = process.getBuiltinModule("node:child_process");
+        const inspect = (command, argv) => {
+          const result = spawnSync(command, argv, {
+            timeout: 1500,
+            encoding: "utf8",
+          });
+          if (result.status !== 0 && result.status !== 1)
+            throw Error("Owned utility sample unavailable");
+          return result.status === 0;
+        };
+        const pid = String(child.pid);
+        samples.push({
+          stage,
+          elapsedMs: Date.now() - start,
+          childObserved: inspect("/usr/bin/pgrep", ["-P", pid]),
+          inetFdObserved: inspect("/usr/sbin/lsof", [
+            "-nP",
+            "-a",
+            "-p",
+            pid,
+            "-i",
+            "-Fp",
+          ]),
+        });
+      }
+      return new Promise((resolve, reject) => {
+        let metadata,
+          candidate,
+          ackSent = false,
+          stopping = false;
+        const fail = () => {
+          if (stopping) return;
+          stopping = true;
+          child.kill();
+          reject(Error("Isolated Claude utility smoke failed"));
+        };
+        const timer = setTimeout(fail, 10000);
+        child.once("error", fail);
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          if (!stopping && metadata && candidate && ackSent && code === 0)
+            resolve({
+              metadata,
+              candidate,
+              ackSent,
+              code,
+              elapsedMs: Date.now() - start,
+              samples,
+            });
+          else
+            reject(
+              Error("Isolated Claude utility exit unconfirmed or abnormal"),
+            );
+        });
+        child.on("message", (frame) => {
+          try {
+            if (!metadata && frame?.probe === true && frame.pid === child.pid) {
+              metadata = frame;
+              sample("startup-after-request-posted");
+              return;
+            }
+            if (
+              !metadata ||
+              candidate ||
+              frame?.id !== id ||
+              frame.ok !== true ||
+              frame.rawCount !== 0 ||
+              frame.excluded !== 0 ||
+              !Array.isArray(frame.rows) ||
+              frame.rows.length !== 0 ||
+              Object.keys(frame).sort().join() !==
+                "excluded,id,ok,rawCount,rows"
+            )
+              return fail();
+            candidate = {
+              rawCount: frame.rawCount,
+              excluded: frame.excluded,
+              rows: [],
+            };
+            sample("after-candidate-before-ack");
+            child.postMessage({ id, finish: true });
+            ackSent = true;
+          } catch {
+            fail();
+          }
+        });
+        // Match production's initial post timing, independently of observing
+        // the wrapper metadata. The parent does not wait for a ready frame.
+        child.postMessage({ id, root: project, offset: 0, limit: 25 });
+      });
+    },
+    {
+      entry,
+      wrapper,
+      id,
+      profile: await realpath(profile),
+      project: await realpath(project),
+      cwd: dirname(entry),
+    },
+  );
+  assert.equal(observation.metadata.sentinelPresent, false);
+  assert.equal(observation.metadata.langPresent, true);
+  assert.equal(observation.metadata.configPresent, true);
+  assert.equal(Number.isSafeInteger(observation.metadata.extraCount), true);
+  assert.deepEqual(await readdir(profile), []);
+  assert.deepEqual(await readdir(project), []);
+  console.log(
+    JSON.stringify({
+      isolatedCatalog: observation,
+      profileEntryCountAfter: 0,
+      projectEntryCountAfter: 0,
+    }),
+  );
+  check(
+    "released Claude worker lists only the synthetic empty profile and exits after its completion ACK",
+  );
+}
+
 /** Exercise v1 compatibility and v2 selection with real hidden windows in an isolated app. */
 async function checkRendererManifest() {
   const appRoot = join(area, "resource-app");
@@ -323,6 +630,7 @@ async function checkRendererManifest() {
   for (const name of [
     "main",
     "coordinator",
+    "catalog",
     "preload",
     "native/electron",
     "renderer",
@@ -332,6 +640,7 @@ async function checkRendererManifest() {
   for (const name of [
     "main/main.cjs",
     "coordinator/worker.cjs",
+    "catalog/claude-worker.cjs",
     "preload/preload.cjs",
     "native/electron/better_sqlite3.node",
   ]) {
@@ -510,6 +819,7 @@ async function checkBadLedger(directory, reason, prepare) {
 }
 
 try {
+  await checkNoAncestorSdk();
   await mkdir(selected);
   const page = await launch(userData);
   const windowOptions = await running.evaluate(({ BrowserWindow, app }) => {
@@ -569,6 +879,8 @@ try {
       require: typeof window.require,
       process: typeof window.process,
       ipcRenderer: typeof window.ipcRenderer,
+      rendererOracle: typeof window.matchCatalogRoot,
+      preloadOracle: typeof window.workbench.matchCatalogRoot,
     },
     popupDenied: window.open("about:blank") === null,
   }));
@@ -576,21 +888,31 @@ try {
     methods: [
       "addMember",
       "chooseDirectory",
+      "closeCatalog",
       "createProject",
       "getProject",
+      "grantCatalogSource",
       "listConnections",
       "listEvents",
       "listProjects",
+      "onCatalogInvalidated",
+      "openCatalog",
+      "readCatalog",
       "registerConnection",
+      "revokeCatalogSource",
     ],
     types: {
       require: "undefined",
       process: "undefined",
       ipcRenderer: "undefined",
+      rendererOracle: "undefined",
+      preloadOracle: "undefined",
     },
     popupDenied: true,
   });
-  check("sandboxed Electron window exposes the exact eight browser commands");
+  check(
+    "sandboxed Electron window exposes the exact fourteen browser capabilities",
+  );
   const invalid = await page.evaluate(async () => {
     const extra = await window.workbench.listProjects({
       path: "/synthetic/path",
@@ -726,6 +1048,126 @@ try {
   );
   assert.equal(created.ok, true);
   assert.equal(created.value.directoryStatus, "available");
+  const catalog = await page.evaluate(async (projectId) => {
+    let rejectedNonFunction = false;
+    try {
+      window.workbench.onCatalogInvalidated({});
+    } catch {
+      rejectedNonFunction = true;
+    }
+    const notices = [];
+    window.smokeCatalogNotices = notices;
+    const unsubscribe = window.workbench.onCatalogInvalidated(() =>
+      notices.push(["unsubscribed"]),
+    );
+    const throwing = window.workbench.onCatalogInvalidated(() => {
+      throw new Error("synthetic listener failure");
+    });
+    const active = window.workbench.onCatalogInvalidated((...args) =>
+      notices.push(args),
+    );
+    window.smokeCatalogRelease = () => {
+      throwing();
+      active();
+    };
+    unsubscribe();
+    unsubscribe();
+    const opened = await window.workbench.openCatalog({ projectId, n: 1 });
+    const invalid = await window.workbench.openCatalog({ projectId, n: 2 }, {});
+    const wrongToken = await window.workbench.readCatalog({
+      viewId: projectId,
+      source: "claude-code",
+      mode: "refresh",
+    });
+    const requestedNotice = await window.workbench.revokeCatalogSource({
+      viewId: opened.value.viewId,
+      source: "claude-code",
+    });
+    const privateSurface = [
+      typeof window.ipcRenderer,
+      typeof window.workbench.send,
+    ];
+    const closed = await window.workbench.closeCatalog({ n: 2 });
+    return {
+      opened,
+      invalid,
+      wrongToken,
+      rejectedNonFunction,
+      requestedNotice,
+      privateSurface,
+      closed,
+      release: typeof active,
+    };
+  }, created.value.project.id);
+  assert.equal(catalog.opened.ok, true);
+  assert.equal(catalog.rejectedNonFunction, true);
+  assert.equal(catalog.release, "function");
+  assert.deepEqual(catalog.privateSurface, ["undefined", "undefined"]);
+  assert.equal(catalog.invalid.error.code, "VALIDATION_ERROR");
+  assert.equal(catalog.wrongToken.error.code, "FORBIDDEN");
+  assert.equal(catalog.requestedNotice.ok, true);
+  assert.deepEqual(
+    catalog.opened.value.sources.map(({ source, status }) => [source, status]),
+    [
+      ["codex", "unavailable"],
+      [
+        "claude-code",
+        process.platform === "darwin" ? "ungranted" : "unavailable",
+      ],
+      ["deepseek-harness-desktop", "unavailable"],
+      ["kimi-work", "unavailable"],
+    ],
+  );
+  assert.deepEqual(catalog.closed, { ok: true, value: null });
+  // The isolated harness injects a malformed packet and one valid DTO at
+  // the main-frame transport boundary. This tests the built preload wrapper
+  // without providing any test-only RPC or turning on a vendor source.
+  const validNotice = {
+    viewId: catalog.opened.value.viewId,
+    source: "claude-code",
+    state: {
+      source: "claude-code",
+      status: "ungranted",
+      reason: "capture-locked",
+      revision: 8,
+    },
+  };
+  await running.evaluate(({ BrowserWindow }, notice) => {
+    const frame = BrowserWindow.getAllWindows()[0].webContents.mainFrame;
+    frame.send("workbench:catalog-invalidated", { ...notice, sender: "extra" });
+    frame.send("workbench:catalog-invalidated", notice);
+  }, validNotice);
+  await page.waitForFunction(() => window.smokeCatalogNotices.length > 0);
+  const delivered = await page.evaluate(() => {
+    window.smokeCatalogRelease();
+    const result = window.smokeCatalogNotices;
+    delete window.smokeCatalogNotices;
+    delete window.smokeCatalogRelease;
+    return result;
+  });
+  assert.deepEqual(delivered, [[validNotice]]);
+  const beforeReload = await ask(page, "openCatalog", {
+    projectId: created.value.project.id,
+    n: 3,
+  });
+  assert.equal(beforeReload.ok, true);
+  await page.reload();
+  const staleView = await ask(page, "grantCatalogSource", {
+    viewId: beforeReload.value.viewId,
+    source: "claude-code",
+  });
+  assert.equal(staleView.error.code, "FORBIDDEN");
+  const afterReload = await ask(page, "openCatalog", {
+    projectId: created.value.project.id,
+    n: 1,
+  });
+  assert.equal(afterReload.ok, true);
+  assert.notEqual(afterReload.value.viewId, beforeReload.value.viewId);
+  assert.deepEqual(afterReload.value.sources, beforeReload.value.sources);
+
+  check(
+    "built catalog IPC validates its envelope, projects source availability and preserves the sandbox",
+  );
 
   const duplicate = await page.evaluate(
     (data) => window.workbench.createProject(data),
@@ -846,6 +1288,7 @@ try {
     "actual utility runtime and explicit Electron native binding identified",
   );
 
+  await checkClaudeUtility();
   if (process.platform === "darwin") await checkReopen(created.value.project);
   else await exit();
   await rename(selected, join(area, "moved-project"));
@@ -886,6 +1329,7 @@ try {
   await checkBadLedger(join(area, "corrupt"), "corrupt", (path) =>
     writeFile(path, Buffer.alloc(600, 0x5a)),
   );
+  await noOracleOutsideIsolatedMain();
   console.log(`Verified ${checks.length} Electron smoke stages.`);
 } finally {
   await exit();

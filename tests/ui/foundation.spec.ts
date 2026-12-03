@@ -25,6 +25,10 @@ import {
   type ElectronApplication,
   type Page,
 } from "playwright";
+import {
+  publicCatalogPreservesCoordinator,
+  verifyCatalogRendererRaces,
+} from "./catalog.ts";
 import { runReviewChecks, withMemberInspector } from "./foundation-review.ts";
 import { runWorkerRecovery } from "./recovery.spec.ts";
 import { assertNaturalWindowSize } from "./window-size.ts";
@@ -333,6 +337,14 @@ async function foundation() {
   await page
     .getByText("主 Agent 的连接尚未验证，暂时无法发送消息。", { exact: true })
     .waitFor();
+  const beforeCatalog = counts();
+  await publicCatalogPreservesCoordinator(
+    page,
+    application!,
+    evidence,
+    "发送给 Codex",
+  );
+  assert.deepEqual(counts(), beforeCatalog);
   await page.screenshot({ path: join(evidence, "ui-project.png") });
   const natural = await recordLayout(page, "natural");
   const defaultSize = await application!.evaluate(
@@ -874,6 +886,10 @@ try {
       await close();
     }
     await review();
+    if (!focusReview) {
+      await close();
+      await verifyCatalogRendererRaces(root, area, evidence, electronPath);
+    }
   }
   passed = true;
 } finally {

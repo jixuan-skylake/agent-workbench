@@ -827,3 +827,110 @@ ul {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Project-view controls and compact catalog rows share the workspace tokens.
+   Flex wrapping keeps actions and coverage within the column at 200% zoom. */
+.project-views {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-block-start: 19px;
+  border-block-end: 1px solid var(--line);
+}
+.project-views button {
+  border-color: transparent;
+  border-block-end-color: transparent;
+  border-radius: 7px 7px 0 0;
+  background: transparent;
+  color: var(--muted);
+}
+.project-views button[aria-pressed="true"] {
+  color: var(--accent);
+  border-block-end: 2px solid var(--accent);
+  background: var(--accent-wash);
+}
+.session-catalog {
+  display: grid;
+  gap: 7px;
+  padding-block: 18px 22px;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.catalog-note {
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+.catalog-sources,
+.catalog-roots {
+  margin: 5px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.catalog-source {
+  border-block-start: 1px solid var(--line);
+  padding-block: 11px;
+}
+.catalog-source:last-child {
+  border-block-end: 1px solid var(--line);
+}
+.catalog-source-head,
+.catalog-actions,
+.catalog-observation-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+.catalog-source-head,
+.catalog-observation-head {
+  justify-content: space-between;
+}
+.catalog-source h3 {
+  margin: 0 0 3px;
+  font-size: 0.95rem;
+}
+.catalog-actions {
+  gap: 7px;
+}
+.catalog-actions button {
+  max-inline-size: 100%;
+}
+.catalog-actions .catalog-revoke {
+  color: #7e363c;
+}
+.catalog-observation {
+  display: grid;
+  gap: 9px;
+  margin-block-start: 10px;
+  padding-block-start: 9px;
+  border-block-start: 1px solid var(--line);
+  font-size: 0.9rem;
+}
+.catalog-observation > button {
+  justify-self: start;
+}
+.catalog-filter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.catalog-roots button {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  width: 100%;
+  text-align: start;
+  color: var(--muted);
+  border-width: 0 0 1px;
+  border-radius: 0;
+  background: transparent;
+}
+.catalog-roots button strong {
+  color: var(--ink);
+}
+.catalog-roots button[aria-pressed="true"] {
+  background: var(--accent-wash);
+  border-block-end-color: var(--accent);
+}

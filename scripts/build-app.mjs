@@ -22,6 +22,7 @@ import { rebuild } from "@electron/rebuild";
 import { build } from "esbuild";
 import { extract } from "tar";
 import { build as buildRenderer } from "vite";
+import { locateClaudeSdk } from "../src/catalog/claude-installation.ts";
 import { publishRendererResources } from "./renderer-resources.mjs";
 
 /* global fetch, AbortSignal */
@@ -37,6 +38,17 @@ const lock = JSON.parse(
 const electronManifest = JSON.parse(
   await readFile(join(installed("electron"), "package.json"), "utf8"),
 );
+// Use the runtime's confined locator from the final main entry directory.
+// This checks the app's own installation without importing the vendor SDK.
+const claudeSdkName = "@anthropic-ai/claude-agent-sdk";
+if (
+  manifest.dependencies[claudeSdkName] !== "0.3.334" ||
+  lock.packages[`node_modules/${claudeSdkName}`]?.version !== "0.3.334" ||
+  !(await locateClaudeSdk(join(root, "dist/main")))
+)
+  throw new Error(
+    "Installed Claude SDK differs from the verified catalog release.",
+  );
 const sqliteSource = installed("better-sqlite3");
 const sqliteManifest = JSON.parse(
   await readFile(join(sqliteSource, "package.json"), "utf8"),
@@ -145,6 +157,7 @@ try {
     entryPoints: {
       "main/main": "src/main/main.ts",
       "preload/preload": "src/preload/preload.ts",
+      "catalog/claude-worker": "src/catalog/claude-worker.ts",
       "coordinator/worker": "src/coordinator/worker.ts",
     },
     bundle: true,
@@ -155,7 +168,7 @@ try {
     target: "node24",
     // The worker loads the npm wrapper and selects its separate native
     // binding by absolute path. The other two entry points import neither.
-    external: ["electron", "better-sqlite3"],
+    external: ["electron", "better-sqlite3", claudeSdkName],
     logLevel: "info",
   });
   await buildRenderer({

@@ -52,6 +52,21 @@ jobs:
           package-manager-cache: false
       - name: Install npm dependencies from the lockfile
         run: npm ci --ignore-scripts --registry=https://registry.npmjs.org
+      - name: Report installed Claude SDK package sizes
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from "node:child_process";
+          import { existsSync, readFileSync } from "node:fs";
+          const sdk = "@anthropic-ai/claude-agent-sdk";
+          const lock = JSON.parse(readFileSync("package-lock.json", "utf8")).packages;
+          for (const name of [sdk, ...Object.keys(lock[`node_modules/${sdk}`].optionalDependencies)]) {
+            const dir = `node_modules/${name}`;
+            if (!existsSync(dir)) continue;
+            const { version } = JSON.parse(readFileSync(`${dir}/package.json`, "utf8"));
+            const kib = execFileSync("du", ["-sk", dir], {encoding:"utf8"}).split(/\s+/)[0];
+            console.log(`${name} ${version}: ${kib} KiB`);
+          }
+          NODE
       - name: Check TypeScript types
         run: npm run typecheck
       - name: Lint TypeScript and JavaScript
@@ -72,6 +87,9 @@ jobs:
       - name: Exercise the public desktop interface
         if: runner.os == 'macOS'
         run: npm run test:ui
+      - name: Verify the Mac directory with isolated synthetic roots
+        if: runner.os == 'macOS'
+        run: npm run test:catalog:mac
       - name: Interrupt the owned coordinator and verify read-only recovery
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.native-smoke.outcome == 'success' }}
         run: npm run test:recovery

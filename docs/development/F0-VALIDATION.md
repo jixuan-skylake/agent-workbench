@@ -32,3 +32,8 @@ Playwright 的 Electron 支持为实验性。自动化使用 sandbox，默认隔
 - 最终候选的作者检查、独立代码审查、独立测试、协调者人工 UI、具名终审与 GitHub CI 分别记录。最终签核以对应提交的 PR 和实际运行结果为准，文档中的矩阵表示预期检查入口。
 
 用户授权本项目在必要质量门全部通过后自动合入。合入以后复核 main 上真实 CI。
+
+## 后续节点
+
+- [Mac 会话目录验收入口](../../README.md#mac-会话目录验收)
+- [Mac 会话目录规格](../superpowers/specs/2026-12-02-mac-session-catalog.md)

@@ -3,6 +3,8 @@
  * Connections and member sharing express local registration only. These types carry
  * no provider credentials and expose no process or filesystem operations.
  */
+import type { CatalogAPI } from "./catalog.js";
+
 export type Provider =
   "codex" | "deepseek-harness" | "claude-code" | "antigravity";
 export type Role = "coordinator" | "implementer" | "reviewer" | "tester";
@@ -132,7 +134,7 @@ export interface RecoveryOptions {
 type OptionalRecovery = [] | [options: RecoveryOptions];
 
 /** This surface is a typed caller aid. Receivers validate every runtime request. */
-export interface WorkbenchAPI {
+export interface WorkbenchAPI extends CatalogAPI {
   registerConnection(
     input: RegisterConnection,
     ...recovery: OptionalRecovery
