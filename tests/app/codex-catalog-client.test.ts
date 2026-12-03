@@ -10,6 +10,7 @@ import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import {
   mkdir,
+  lstat,
   mkdtemp,
   readFile,
   readdir,
@@ -604,9 +605,21 @@ describe("owned helper", () => {
     const bound = await replaced.scope();
     const session = new AbortController();
     expect((await replaced.page(bound, session.signal)).ok).toBe(true);
-    // Replace the existing index file: same name, new identity.
-    await rm(join(replaced.codexHome, "state_5.sqlite"));
-    await writeFile(join(replaced.codexHome, "state_5.sqlite"), "");
+    // Replace the existing index file: same name, new identity. Deleting the
+    // file and recreating it under the same name does not guarantee a new
+    // inode (a filesystem may reuse the freed one, which would leave the
+    // identity unchanged and silently void this scenario). So the new empty
+    // file is created exclusively in the same directory while the old one
+    // still exists, and then renamed over it. The explicit dev/ino assertions
+    // prove the precondition actually holds before the client is exercised.
+    const statePath = join(replaced.codexHome, "state_5.sqlite");
+    const stagedPath = join(replaced.codexHome, "state_5.replacement");
+    const before = await lstat(statePath, { bigint: true });
+    await writeFile(stagedPath, "", { flag: "wx" });
+    await rename(stagedPath, statePath);
+    const after = await lstat(statePath, { bigint: true });
+    expect(after.dev).toBe(before.dev);
+    expect(after.ino).not.toBe(before.ino);
     expect(
       await replaced.page(bound, session.signal, {
         lane: "active",
