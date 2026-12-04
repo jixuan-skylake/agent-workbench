@@ -14,8 +14,8 @@
  *     process.execPath. Component identity is faked on purpose, which is why
  *     this construct is reachable only inside the strict gate below.
  *   - "g3-candidate" (prepared, reviewed G3 entry; never run by this package):
- *     the real pinned component and default profile with the unchanged
- *     identity gate (an UNKNOWN old-image guard still refuses), restricted to
+ *     the pinned component and default profile with identity checks for
+ *     the owned helper, its profile and existing index, restricted to
  *     the single project named by the private sample file that the runner
  *     bound by SHA-256, and every grant still needs the native answer.
  * - The strict gate is: not packaged, NODE_ENV=test, exactly one test userData
@@ -587,10 +587,6 @@ export function createSyntheticCodexConstruct(
     realpath: (path) => real.realpath(path),
     sha256: async () => digest,
     codesign: async () => ({ strict: true, teamId: CODEX_COMPONENT.teamId }),
-    // An absolute unrelated comm makes the old-image guard decidable.
-    processes: async () => [
-      { pid: 1, startedAtSeconds: 0, comm: "/sbin/launchd" },
-    ],
   };
   const append =
     base.append ??
@@ -734,11 +730,12 @@ export function codexConsentOptions(
       `项目目录：${scope.directoryIdentity.canonicalPath}`,
       `默认 Codex 资料目录：${scope.sourceInstance.configRoot}`,
       `官方组件：Codex 桌面版内置组件，固定版本 ${scope.codexReader.version}`,
-      "只查询官方索引中工作目录与上述项目目录完全相同的会话，包括活跃与归档会话、子 Agent 和分叉。不读取会话正文，不接管、继续或新建会话，也不发送消息。",
-      "官方列表响应可能附带会话名称或预览片段。工作台收到后即丢弃这些字段，只保留短 ID、更新时间、归档状态和关系，不另存、不展示也不转发；原始响应仍会短暂进入本机内存。",
-      "账号范围按官方“当前账号可见”规则，可能包含旧版共享记录；使用 API Key 登录时不按账号筛选。这不是账号隔离。只接受当前账号独占记录时，请取消。",
-      "官方组件会像正常打开 Codex 一样载入登录和配置，可能联网，可能读写已有运行库和诊断日志（含已配置的日志目录），也可能安装或更新自带系统技能和 installation_id。启动前它会检查数据位置、组织强制功能和遥测约束，工作台只取这几项有限结果，不读取配置、环境变量、凭据或私有数据库内容。",
-      "只读取上述默认资料目录中已有的索引。这不是强物理或系统级写隔离，检查与启动之间仍可能发生变化。不接受这些正常副作用时，请取消。",
+      "只查询工作目录与上述项目目录完全相同的已索引会话，包括活跃与归档会话、子 Agent 和分叉。工作台不调用会话正文读取接口，不接管、继续或新建会话，也不发送消息。",
+      "官方组件生成列表时会探测会话路径，可能读取会话文件的元数据头和历史标题索引。工作台不直接打开这些文件，只通过官方接口接收列表。响应中的名称或预览片段可能短暂进入本机内存。工作台只保留目录所需字段，丢弃名称和预览，不展示、不保存、不转发。",
+      "“当前账号可见”依据组件载入的登录身份筛选。旧版无账号标记的记录可能跨账号可见。API Key 模式不按账号筛选，仍受本次目录等查询条件限制。工作台不保证账号隔离。",
+      "官方组件会载入登录和配置，可能联网、读写运行库和诊断日志（含自定目录）、安装或更新系统技能和 installation_id。预检核对数据位置、组织强制功能和遥测约束。工作台不直接读取配置、环境变量值、凭据或私有数据库内容。",
+      "正常启动可能迁移或回填本地索引，索引损坏时可能先备份再重建。检查与启动之间仍可能发生变化，工作台无法隔离这些写入。",
+      "其他 Codex 进程可能共享资料目录并更新索引，分页结果可能变化。工作台不提供跨版本互斥，也不保证不同版本并发兼容。若桌面版已更新但仍在运行，建议首次读取前先手动重启桌面版。",
       "在其他 App 输入密码或密钥前，请先在会话页撤回读取权限。",
     ].join("\n\n"),
     buttons: ["取消", "允许读取 Codex 会话"],

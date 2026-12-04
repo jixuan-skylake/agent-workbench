@@ -29,7 +29,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createCodexSystem,
   type CodexComponent,
-  type ProcessSample,
 } from "../../src/catalog/codex-binary.js";
 import type { CodexBoundScope } from "../../src/catalog/catalog.js";
 import {
@@ -125,9 +124,6 @@ async function world(options: WorldOptions = {}) {
   };
   const gate = {
     digest: component.sha256,
-    // An absolute comm makes the old-image guard decidable ("clear").
-    processes: [{ pid: 1, startedAtSeconds: 0, comm: "/sbin/launchd" }] as
-      ProcessSample[] | null,
     lstats: 0,
   };
   const real = createCodexSystem();
@@ -140,7 +136,6 @@ async function world(options: WorldOptions = {}) {
     },
     sha256: async () => gate.digest,
     codesign: async () => ({ strict: true, teamId: team }),
-    processes: async () => gate.processes,
   };
   const spawns: Array<{
     file: string;
@@ -367,13 +362,6 @@ describe("admission and preparation", () => {
         "component hash",
         async (w) => {
           w.gate.digest = "0".repeat(64);
-        },
-        "endpoint-unavailable",
-      ],
-      [
-        "unknown old-image guard",
-        async (w) => {
-          w.gate.processes = null;
         },
         "endpoint-unavailable",
       ],
@@ -1429,21 +1417,68 @@ describe("cancelled launch handoff and private directories", () => {
 });
 
 describe("cancellation and publication races (P2 R1)", () => {
+  for (const changed of ["component", "profile", "index"] as const) {
+    it(`rejects a replaced ${changed} during directory preparation before the first spawn`, async () => {
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const w = await world({
+        spawn: stubSpawn({}),
+        beforeLstat: async (path) => {
+          if (path.endsWith("/work")) {
+            entered.resolve();
+            await resume.promise;
+          }
+        },
+      });
+      const scope = await w.scope();
+      const pending = w.page(scope, new AbortController().signal);
+      await entered.promise;
+      // Keep the old inode alive, and preserve the executable size. A check
+      // that only looks at the pathname or size cannot detect this change.
+      const index = join(w.codexHome, "state_5.sqlite");
+      if (changed === "profile") {
+        await rename(w.codexHome, join(w.home, "previous"));
+        await mkdir(w.codexHome);
+        await writeFile(index, "");
+      } else {
+        const path = changed === "component" ? w.component.executable : index;
+        await rename(path, join(w.root, "previous"));
+        await writeFile(path, changed === "component" ? "fake" : "");
+      }
+      resume.resolve();
+      expect(await pending).toMatchObject({
+        ok: false,
+        error: { reason: "scope-unverified" },
+      });
+      expect(w.spawns).toEqual([]);
+      await expect.poll(() => readdir(w.work)).toEqual([]);
+    });
+  }
+
   for (const action of ["close", "abort"] as const) {
-    for (const step of ["state-check", "directory-check"] as const) {
+    for (const step of [
+      "state-check",
+      "directory-check",
+      "preflight-recheck",
+    ] as const) {
       it(`spawns nothing after ${action} during the ${step} (QA-01)`, async () => {
         const launched: string[] = [];
         const entered = Promise.withResolvers<void>();
         const resume = Promise.withResolvers<void>();
         let armed = false;
+        let preparing = false;
         const w = await world({
           spawn: stubSpawn({ launched }),
           beforeLstat: async (path) => {
-            // state-check: the scope inspection; directory-check: the work root.
+            // Pause the initial inspection, work root check, or the component
+            // recheck after the two temporary directories have been created.
+            if (path.endsWith("/work")) preparing = true;
             const hit =
               step === "state-check"
                 ? path.endsWith("/state_5.sqlite")
-                : path.endsWith("/work");
+                : step === "directory-check"
+                  ? path.endsWith("/work")
+                  : preparing && path.endsWith("/MacOS/codex");
             if (armed && hit) {
               armed = false;
               entered.resolve();
@@ -1460,9 +1495,13 @@ describe("cancellation and publication races (P2 R1)", () => {
           expect(await w.client.close()).toEqual({ exitObserved: true });
         else session.abort();
         resume.resolve();
-        expect((await pending).ok).toBe(false);
+        expect(await pending).toMatchObject({
+          ok: false,
+          error: { reason: "service-unavailable" },
+        });
         expect(launched).toEqual([]);
         expect(w.spawns).toEqual([]);
+        await expect.poll(() => readdir(w.work)).toEqual([]);
       });
     }
   }

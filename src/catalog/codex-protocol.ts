@@ -6,26 +6,31 @@
  * classify each inbound line, check the initialize reply and project one
  * thread/list result into the minimal catalog rows. This module performs no
  * process, filesystem, network, clock or logging work; the main-process client
- * that owns the helper (a later package) supplies lines and acts on the result.
+ * that owns the helper supplies lines and acts on the result.
  *
- * Boundaries and agreed decisions (INTEGRATION-DECISIONS-V1 and design V3):
+ * Boundaries and agreed decisions (INTEGRATION-DECISIONS-V1.2 and design V3):
  * - thread/list always pins the exact bound directory string, the existing
- *   state index only (useStateDbOnly), currentAccountOnly, six source kinds,
- *   every model provider and one archived/active lane with an opaque cursor.
+ *   state index as candidate source (useStateDbOnly), currentAccountOnly,
+ *   six source kinds, every model provider and one archived/active lane
+ *   with an opaque cursor.
  *   The first request of each lane carries no vendor cursor. A failure never
  *   loosens these filters or switches to another method.
- * - currentAccountOnly is the vendor's visibility rule, not an account ACL.
- *   API-key or legacy shared history may still appear. Callers must disclose it.
+ * - The pinned helper can also probe session paths and read metadata headers
+ *   and the legacy title index. Its normal startup may maintain or recover
+ *   the shared index. Pages can reflect changes between requests.
+ * - currentAccountOnly uses the helper's loaded sign-in identity. API-key
+ *   mode skips account filtering, still subject to the directory and other
+ *   filters. Legacy unscoped records may appear across accounts.
  * - Directory strings are compared exactly. Nothing here calls path.resolve or
  *   realpath to turn a relative, non-normalized, parent or worktree spelling
  *   into the authorized directory.
- * - Only id, cwd, ephemeral, updatedAt, source, forkedFromId and parentThreadId
- *   are read from a thread. Titles, previews, paths, turns, session ids, status
- *   and every other field are never read or copied. sessionId is not a root.
+ * - Raw JSON can include names and previews in memory. The projector reads
+ *   only id, cwd, ephemeral, updatedAt, source, forkedFromId and parentThreadId
+ *   from a thread and discards the rest. sessionId is not a root.
  * - Notifications are classified from `method` alone; `params` is never read
  *   because a configWarning body can contain configuration paths or values.
- * - Error replies keep only the numeric code. Messages are never parsed, so no
- *   authentication, quota or safety reason is inferred from vendor text.
+ * - Error replies require a string message but only the numeric code affects
+ *   the reason. No authentication, quota or safety reason is inferred from text.
  *
  * The method names below come from the 0.171.0-alpha.13 generated app-server
  * JSON Schema (openai/codex, Apache-2.0; ServerNotification.json in the schema

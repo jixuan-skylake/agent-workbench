@@ -1,12 +1,11 @@
 /**
  * Identity gate for the single supported Codex component: the CLI bundled in
  * the Codex desktop app, pinned to version 0.171.0-alpha.13 (design V3 §4,
- * decisions V1).
+ * decisions V1.2).
  *
  * Responsibility: decide, from metadata, a streamed SHA-256 and the system
  * code-signing verifier, whether the fixed executable is exactly the
- * whitelisted build, and run the conservative old-running-image guard. The
- * gate never executes the component itself.
+ * whitelisted build. The gate never executes the component itself.
  *
  * Boundaries and failure semantics:
  * - The path is fixed; nothing from the environment, IPC or the renderer can
@@ -22,20 +21,15 @@
  *   is discarded (fail closed). Residual: a change deep inside the bundle that
  *   touches none of these entries is not detected by the cache; the strict
  *   signature check covers it whenever the proof is recomputed.
- * - The old-image guard compares the start time of running processes whose
- *   ps `comm` is the fixed path against the executable's ctime. A process that
- *   started at or before the ctime second may still run an older image and
- *   fails the gate ("stale"). This is a conservative rejection only;
- *   lstart/ctime are not a vnode identity proof. "clear" additionally needs
- *   every other sample to prove it is NOT the target: only an absolute comm
- *   that is neither a prefix of the target path (ps may truncate) nor an
- *   extension of it does. A bare name ("codex"), a relative or bracketed name,
- *   a possibly truncated path, an empty sample or a failed sample makes the
- *   guard "unknown", and callers must keep the real profile closed. Whether
- *   the platform's ps actually reports full paths is not assumed here; it
- *   needs separate metadata evidence. ps arguments (`args`) are never read.
- * - All identity failures map to the public reason endpoint-unavailable; the
- *   internal detail is kept for tests and diagnostics only.
+ * - This proof covers the files selected for our own strict preflight and
+ *   stdio server. The pinned stdio command handles requests in that process.
+ *   We neither enumerate other applications nor determine which versions
+ *   they run. They may concurrently change the same profile or index.
+ * - Checking a path and launching it are separate operations. A metadata
+ *   recheck narrows that interval but cannot bind the kernel's executable
+ *   image atomically or undo changes made by a process that already started.
+ * - verify() reports endpoint-unavailable and keeps the detail internal.
+ *   A later unchanged() failure invalidates the client's bound scope.
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -80,16 +74,9 @@ export interface PathStat {
   ctimeNs: bigint;
 }
 
-export interface ProcessSample {
-  pid: number;
-  /** Local start time in whole seconds (ps lstart precision). */
-  startedAtSeconds: number;
-  comm: string;
-}
-
 /**
  * Injectable system access. Every method fails soft: null means "could not
- * prove", which callers treat as failure (or "unknown" for processes).
+ * prove", which callers treat as failure.
  */
 export interface CodexSystem {
   uid(): number;
@@ -99,7 +86,6 @@ export interface CodexSystem {
   codesign(
     bundle: string,
   ): Promise<{ strict: boolean; teamId: string | null } | null>;
-  processes(): Promise<ProcessSample[] | null>;
 }
 
 export interface CodexComponentIdentity {
@@ -112,12 +98,11 @@ export type CodexComponentVerdict =
   | {
       ok: true;
       identity: CodexComponentIdentity;
-      oldImageGuard: "clear" | "unknown";
     }
   | {
       ok: false;
       reason: "endpoint-unavailable";
-      detail: "metadata" | "hash" | "signature" | "changed" | "old-image";
+      detail: "metadata" | "hash" | "signature" | "changed";
     };
 
 const writableByOthers = 0o022;
@@ -200,12 +185,9 @@ export class CodexComponentGate {
         if (!after || after.key !== before.key) return fail("changed");
         this.#proven = before.key;
       }
-      const guard = await this.#oldImageGuard(before.ctimeNs);
-      if (guard === "stale") return fail("old-image");
       return {
         ok: true,
         identity: Object.freeze({ key: before.key, ctimeNs: before.ctimeNs }),
-        oldImageGuard: guard,
       };
     } catch {
       return fail("metadata");
@@ -225,79 +207,6 @@ export class CodexComponentGate {
       return false;
     }
   }
-
-  /**
-   * "stale" if any exact-path sample may run an older image; otherwise
-   * "unknown" unless every remaining sample provably names another file. A
-   * definite stale match takes precedence over unprovable samples.
-   */
-  async #oldImageGuard(
-    ctimeNs: bigint,
-  ): Promise<"clear" | "unknown" | "stale"> {
-    const samples = await this.system.processes();
-    if (!samples || samples.length === 0) return "unknown";
-    const target = this.component.executable;
-    const ctimeSeconds = Number(ctimeNs / 1_000_000_000n);
-    let unprovable = false;
-    for (const { comm, startedAtSeconds } of samples) {
-      if (comm === target) {
-        if (startedAtSeconds <= ctimeSeconds) return "stale";
-        continue;
-      }
-      const otherFile =
-        comm.startsWith("/") &&
-        !target.startsWith(comm) &&
-        !comm.startsWith(target);
-      if (!otherFile) unprovable = true;
-    }
-    return unprovable ? "unknown" : "clear";
-  }
-}
-
-const months = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-];
-const psLine =
-  /^\s*(\d+)\s+[A-Z][a-z]{2}\s+([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})\s+(.+)$/;
-
-/**
- * Parse `ps -axo pid=,lstart=,comm=` (LANG=C). Any unparsable line makes the
- * whole sample unknown (null) rather than silently skipping a process.
- */
-export function parsePsOutput(text: string): ProcessSample[] | null {
-  const samples: ProcessSample[] = [];
-  for (const line of text.split("\n")) {
-    if (line.trim() === "") continue;
-    const match = psLine.exec(line);
-    const month = match ? months.indexOf(match[2]!) : -1;
-    if (!match || month < 0) return null;
-    const started = new Date(
-      Number(match[7]),
-      month,
-      Number(match[3]),
-      Number(match[4]),
-      Number(match[5]),
-      Number(match[6]),
-    ).getTime();
-    if (!Number.isFinite(started)) return null;
-    samples.push({
-      pid: Number(match[1]),
-      startedAtSeconds: started / 1000,
-      comm: match[8]!,
-    });
-  }
-  return samples;
 }
 
 /** Extract exactly one well-formed TeamIdentifier from `codesign -dv` output.
@@ -341,9 +250,9 @@ function run(
 }
 
 /**
- * Production system access: native lstat/realpath, a streamed SHA-256,
- * /usr/bin/codesign (strict verify, then -dv for the team only) and
- * /bin/ps without the args column. No shell; minimal fixed environment.
+ * Production system access uses native lstat/realpath, a streamed SHA-256
+ * and /usr/bin/codesign (strict verify, then -dv for the team only). The
+ * verifier runs directly with a minimal fixed environment.
  */
 export function createCodexSystem(): CodexSystem {
   return {
@@ -398,10 +307,6 @@ export function createCodexSystem(): CodexSystem {
       const details = await run("/usr/bin/codesign", ["-dv", bundle]);
       if (!details || details.code !== 0) return null;
       return { strict: true, teamId: parseCodesignTeam(details.stderr) };
-    },
-    async processes() {
-      const ps = await run("/bin/ps", ["-axo", "pid=,lstart=,comm="]);
-      return ps && ps.code === 0 ? parsePsOutput(ps.stdout) : null;
     },
   };
 }

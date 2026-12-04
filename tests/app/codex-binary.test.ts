@@ -1,21 +1,38 @@
 /**
- * Component identity gate for the pinned Codex CLI (V1 / design V3 §4). The
+ * Component identity gate for the pinned Codex CLI (V1.2 / design V3 §4). The
  * whitelist values are the measured bundled-component evidence
  * (OFFICIAL-BUNDLED-BINARY-IDENTITY.json / -SIGNATURE.json). Every file
- * system, hash, codesign and process call goes to an in-memory fake: the
+ * system, hash and external tool call goes to an in-memory fake: the
  * real official binary is never read, hashed, signed-checked or executed.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   CODEX_COMPONENT,
   CodexComponentGate,
+  createCodexSystem,
   parseCodesignTeam,
-  parsePsOutput,
   type CodexComponent,
   type CodexSystem,
   type PathStat,
-  type ProcessSample,
 } from "../../src/catalog/codex-binary.js";
+
+// Exercise the production tool adapter without executing a system utility.
+// Unexpected commands are recorded and fail, even on the original client.
+const execute = vi.hoisted(() =>
+  vi.fn(
+    (
+      file: string,
+      args: string[],
+      _options: unknown,
+      done: (error: Error | null, stdout: string, stderr: string) => void,
+    ) => {
+      if (file !== "/usr/bin/codesign")
+        return done(new Error("unexpected command"), "", "");
+      done(null, "", args[0] === "-dv" ? "TeamIdentifier=2DC432GLL2\n" : "");
+    },
+  ),
+);
+vi.mock("node:child_process", () => ({ execFile: execute }));
 
 const uid = 501;
 const component: CodexComponent = {
@@ -62,16 +79,13 @@ function fakeSystem() {
     files.set(path, stat("directory", 10 + index)),
   );
   files.set(component.executable, stat("file", 99));
-  const calls = { hash: 0, codesign: 0, processes: 0 };
+  const calls = { hash: 0, codesign: 0 };
   const state = {
     digest: component.sha256,
     codesign: { strict: true, teamId: "2DC432GLL2" } as {
       strict: boolean;
       teamId: string | null;
     } | null,
-    processes: [
-      { pid: 1, startedAtSeconds: 1_600_000_000, comm: "/sbin/launchd" },
-    ] as ProcessSample[] | null,
     duringHash: undefined as (() => void) | undefined,
   };
   const system: CodexSystem = {
@@ -89,10 +103,6 @@ function fakeSystem() {
     codesign: async () => {
       calls.codesign++;
       return state.codesign;
-    },
-    processes: async () => {
-      calls.processes++;
-      return state.processes;
     },
   };
   return { system, files, calls, state };
@@ -120,8 +130,31 @@ describe("identity gate", () => {
   it("accepts the pinned metadata, hash and strict signature", async () => {
     const f = fakeSystem();
     const verdict = await new CodexComponentGate(f.system, component).verify();
-    expect(verdict).toMatchObject({ ok: true, oldImageGuard: "clear" });
-    expect(f.calls).toEqual({ hash: 1, codesign: 1, processes: 1 });
+    expect(verdict.ok).toBe(true);
+    expect(f.calls).toEqual({ hash: 1, codesign: 1 });
+  });
+
+  it("uses only the signature verifier, without sampling unrelated processes", async () => {
+    const { system } = fakeSystem();
+    const native = createCodexSystem();
+    const gate = new CodexComponentGate(
+      {
+        ...native,
+        uid: system.uid,
+        lstat: system.lstat,
+        sha256: system.sha256,
+      },
+      component,
+    );
+    const verdict = await gate.verify();
+    expect(verdict.ok).toBe(true);
+    expect((await gate.verify()).ok).toBe(true);
+    expect(execute.mock.calls.map(([file, args]) => [file, args])).toEqual([
+      ["/usr/bin/codesign", ["--verify", "--strict", component.bundle]],
+      ["/usr/bin/codesign", ["-dv", component.bundle]],
+    ]);
+    expect(native).not.toHaveProperty("processes");
+    expect(verdict).not.toHaveProperty("oldImageGuard");
   });
 
   it("caches only a proof for identical file and directory metadata", async () => {
@@ -240,143 +273,6 @@ describe("identity gate", () => {
     expect(f.calls.hash).toBe(2);
   });
 
-  it("refuses a possibly old running image and reports an unknown guard", async () => {
-    const ctimeSeconds = 1_700_000_000;
-    const old = fakeSystem();
-    old.state.processes = [
-      {
-        pid: 7,
-        startedAtSeconds: ctimeSeconds - 10,
-        comm: component.executable,
-      },
-      { pid: 8, startedAtSeconds: ctimeSeconds + 10, comm: "/usr/bin/other" },
-    ];
-    expect(
-      await new CodexComponentGate(old.system, component).verify(),
-    ).toMatchObject({
-      ok: false,
-      detail: "old-image",
-    });
-    const same = fakeSystem();
-    same.state.processes = [
-      { pid: 7, startedAtSeconds: ctimeSeconds, comm: component.executable },
-    ];
-    expect(
-      (await new CodexComponentGate(same.system, component).verify()).ok,
-    ).toBe(false);
-
-    const newer = fakeSystem();
-    newer.state.processes = [
-      {
-        pid: 7,
-        startedAtSeconds: ctimeSeconds + 1,
-        comm: component.executable,
-      },
-    ];
-    expect(
-      await new CodexComponentGate(newer.system, component).verify(),
-    ).toMatchObject({
-      ok: true,
-      oldImageGuard: "clear",
-    });
-
-    for (const processes of [
-      null,
-      [{ pid: 1, startedAtSeconds: 1, comm: "launchd" }],
-    ]) {
-      const unknown = fakeSystem();
-      unknown.state.processes = processes;
-      expect(
-        await new CodexComponentGate(unknown.system, component).verify(),
-      ).toMatchObject({
-        ok: true,
-        oldImageGuard: "unknown",
-      });
-    }
-  });
-
-  it("stays unknown unless every sampled comm proves it is or is not the target (R1-B1)", async () => {
-    const ctimeSeconds = 1_700_000_000;
-    const launchd = {
-      pid: 1,
-      startedAtSeconds: 1_600_000_000,
-      comm: "/sbin/launchd",
-    };
-    const guard = async (processes: ProcessSample[] | null) => {
-      const f = fakeSystem();
-      f.state.processes = processes;
-      return new CodexComponentGate(f.system, component).verify();
-    };
-    // Independent review counterexample: one unrelated absolute path must not
-    // make a bare "codex" sample count as "no target".
-    expect(
-      await guard([
-        launchd,
-        { pid: 7, startedAtSeconds: 1_600_000_000, comm: "codex" },
-      ]),
-    ).toMatchObject({ ok: true, oldImageGuard: "unknown" });
-    for (const comm of [
-      "codex",
-      "MacOS/codex",
-      "./codex",
-      "(codex)",
-      "kernel_task",
-      // A proper prefix of the target path may be a truncated target.
-      "/Fake/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Con",
-      "/Fake/ChatGPT.app",
-    ]) {
-      expect(
-        await guard([
-          launchd,
-          { pid: 9, startedAtSeconds: ctimeSeconds + 50, comm },
-        ]),
-        comm,
-      ).toMatchObject({ ok: true, oldImageGuard: "unknown" });
-    }
-    expect(
-      await guard([
-        { pid: 2, startedAtSeconds: 1, comm: "launchd" },
-        { pid: 3, startedAtSeconds: 1, comm: "codex" },
-      ]),
-    ).toMatchObject({ ok: true, oldImageGuard: "unknown" });
-    // Only absolute, non-prefix paths prove "not the target".
-    expect(
-      await guard([
-        launchd,
-        { pid: 4, startedAtSeconds: 1, comm: "/Fake/Other.app/codex" },
-      ]),
-    ).toMatchObject({ ok: true, oldImageGuard: "clear" });
-    // A definite old image is still rejected even next to unprovable samples.
-    expect(
-      await guard([
-        {
-          pid: 5,
-          startedAtSeconds: ctimeSeconds - 1,
-          comm: component.executable,
-        },
-        { pid: 6, startedAtSeconds: 1, comm: "codex" },
-      ]),
-    ).toMatchObject({ ok: false, detail: "old-image" });
-    expect(
-      await guard([
-        launchd,
-        {
-          pid: 5,
-          startedAtSeconds: ctimeSeconds + 1,
-          comm: component.executable,
-        },
-      ]),
-    ).toMatchObject({ ok: true, oldImageGuard: "clear" });
-    expect(await guard([])).toMatchObject({
-      ok: true,
-      oldImageGuard: "unknown",
-    });
-    expect(await guard(null)).toMatchObject({
-      ok: true,
-      oldImageGuard: "unknown",
-    });
-  });
-
   it("checks for an unchanged identity from metadata alone", async () => {
     const f = fakeSystem();
     const gate = new CodexComponentGate(f.system, component);
@@ -390,28 +286,6 @@ describe("identity gate", () => {
 });
 
 describe("system output parsers", () => {
-  it("parses ps pid, C-locale start time and comm without arguments", () => {
-    const executable = component.executable;
-    expect(
-      parsePsOutput(
-        `    1 Wed Dec  3 09:01:02 2026 /sbin/launchd\n12345 Thu Jan 15 23:59:59 2026 ${executable}\n`,
-      ),
-    ).toEqual([
-      {
-        pid: 1,
-        startedAtSeconds: new Date(2026, 11, 3, 9, 1, 2).getTime() / 1000,
-        comm: "/sbin/launchd",
-      },
-      {
-        pid: 12345,
-        startedAtSeconds: new Date(2026, 0, 15, 23, 59, 59).getTime() / 1000,
-        comm: executable,
-      },
-    ]);
-    expect(parsePsOutput("garbage line\n")).toBe(null);
-    expect(parsePsOutput("  1 Wed Foo  3 09:01:02 2026 /x\n")).toBe(null);
-  });
-
   it("extracts only a well-formed TeamIdentifier", () => {
     expect(
       parseCodesignTeam(

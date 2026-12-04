@@ -1,5 +1,5 @@
 /**
- * Main-process Codex catalog client (design V3 §2/§5/§7, decisions V1/V1.1).
+ * Main-process Codex catalog client (design V3 §2/§5/§7, decisions V1.2).
  *
  * Responsibility: own the single Codex read helper of the application. For a
  * Codex read session it verifies the pinned component and the default
@@ -40,9 +40,10 @@
  *   closed for the app lifetime; close() may wait on the same handle again.
  *   Signals go only through the owned handle, never by PID, and never to any
  *   other Codex process.
- * - Before every launch and after every page the component, profile and
- *   existing state file identities are re-checked; a difference stops
- *   publication and the helper (scope-unverified / endpoint-unavailable).
+ * - Recheck the component, profile and existing index after preparing the
+ *   private directories, between processes and after every page. The host
+ *   also checks scope before a read. A replacement stops publication. These
+ *   samples do not lock the profile or freeze the index across pages.
  * - Launch cancellation: after every await, and immediately before each
  *   spawn, the launch re-checks that it is still the reserved launch of a
  *   live session in an open client; otherwise it starts no process. A check
@@ -652,9 +653,7 @@ export class CodexCatalogClient {
       return unavailable("scope-unverified");
     const verdict = await this.#gate.verify();
     if (this.#closed || signal.aborted) return failure("service-unavailable");
-    // An unknown old-image guard keeps the real profile closed (V1 residual).
-    if (!verdict.ok || verdict.oldImageGuard !== "clear")
-      return unavailable("endpoint-unavailable");
+    if (!verdict.ok) return unavailable("endpoint-unavailable");
     const profile = await this.#profile();
     const state = profile && (await this.#stateFile(profile.configRoot));
     if (this.#closed || signal.aborted) return failure("service-unavailable");
@@ -837,8 +836,7 @@ export class CodexCatalogClient {
     )
       return { ok: false, reason: "scope-unverified" };
     const verdict = await this.#gate.verify();
-    if (!verdict.ok || verdict.oldImageGuard !== "clear")
-      return { ok: false, reason: "endpoint-unavailable" };
+    if (!verdict.ok) return { ok: false, reason: "endpoint-unavailable" };
     const profile = await this.#profile();
     const expected = scope.sourceInstance;
     const state = profile && (await this.#stateFile(profile.configRoot));
@@ -1011,6 +1009,17 @@ export class CodexCatalogClient {
     if (cancelled()) {
       this.#cleanup(dirs);
       return failure("service-unavailable");
+    }
+    // Directory setup awaited filesystem work after the original proof.
+    // Check that same record again before even the first process can run.
+    // Cancellation during this check takes precedence over a stale scope.
+    const unchanged = await this.#unchanged(record);
+    const cancelledBeforeSpawn = cancelled();
+    if (!unchanged || cancelledBeforeSpawn) {
+      this.#cleanup(dirs);
+      return failure(
+        cancelledBeforeSpawn ? "service-unavailable" : "scope-unverified",
+      );
     }
     const env = codexHelperEnv({
       home: dirname(codexHome),
