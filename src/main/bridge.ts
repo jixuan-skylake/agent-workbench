@@ -13,6 +13,7 @@ import {
   validateCloseCatalog,
   validateOpenCatalog,
   validateReadCatalog,
+  type CatalogFailureReason,
   type Source as CatalogSource,
   type SourceState,
 } from "../shared/catalog.js";
@@ -21,6 +22,7 @@ import {
   catalogServiceUnavailable,
   type CatalogSourceAdapter,
   type CatalogWindow,
+  type CodexCatalogSourceAdapter,
 } from "./catalog-ports.js";
 import type { CoordinatorClient, ReceiptValue } from "./coordinator-client.js";
 import {
@@ -145,6 +147,10 @@ export class WorkbenchBridge {
     private readonly trustedURL: string,
     private readonly catalogOptions: {
       sourceAdapter?: CatalogSourceAdapter;
+      /** Optional Codex reader. main passes one only for a gated test or
+       * G3 candidate construct; production passes none, so Codex is
+       * published as "disabled" and no source is enabled silently. */
+      codexAdapter?: CodexCatalogSourceAdapter;
       pageSize?: 1 | 25;
     } = {},
   ) {}
@@ -165,6 +171,8 @@ export class WorkbenchBridge {
       {
         confirmRead: (scope) =>
           window?.confirmRead(scope) ?? Promise.resolve("cancelled"),
+        confirmCodexRead: (scope) =>
+          window?.confirmCodexRead?.(scope) ?? Promise.resolve("cancelled"),
         sendInvalidation: (notice) =>
           window?.sendInvalidation({
             ...notice,
@@ -179,6 +187,7 @@ export class WorkbenchBridge {
             ? "capture-locked"
             : null,
       this.catalogOptions.sourceAdapter,
+      this.catalogOptions.codexAdapter,
     );
     const state: WindowOwner = {
       owner,
@@ -216,6 +225,21 @@ export class WorkbenchBridge {
     }
   }
 
+  /**
+   * Called only by the trusted Codex client (never dispatched over IPC) when
+   * the reader of one read session is lost while idle. Each window's catalog
+   * compares the exact session object, so only the matching current Codex
+   * grant is cleared; Claude and other windows are untouched.
+   */
+  invalidateCodexSession(
+    session: AbortSignal,
+    reason: CatalogFailureReason,
+  ): void {
+    for (const { owner, catalog } of this.#windows.values()) {
+      if (catalog.invalidateCodexSession(owner, session, reason)) return;
+    }
+  }
+
   /** Worker failure or quit ends all catalog grants and seals new admission. */
   stopCatalog(): void {
     if (this.#catalogStopped) return;
@@ -229,6 +253,8 @@ export class WorkbenchBridge {
 
   /** Main-only test hook. Resolve the bound sender's current document at
    * call time, including its live frame, trusted URL and capture state.
+   * Claude, and Codex for the G3 exact-identity check (P3 R1), are answered;
+   * the result is only a boolean and a 0/1 count, never an id or a row.
    */
   matchCatalogRootForTest(
     sender: Sender,
@@ -239,7 +265,7 @@ export class WorkbenchBridge {
     const state = this.#windows.get(sender);
     if (
       !state ||
-      source !== "claude-code" ||
+      (source !== "claude-code" && source !== "codex") ||
       this.#catalogStopped ||
       this.#captureLocks.has(source) ||
       !this.#catalogDocumentIsLive(sender, state)
@@ -265,6 +291,16 @@ export class WorkbenchBridge {
   }
 
   #publishedState(state: SourceState): SourceState {
+    // Without a Codex reader the core keeps Codex at its fixed initial
+    // unavailable state. Name the real cause: the reader is deliberately off
+    // in this build, not an endpoint failure. Same revision, nothing new.
+    if (
+      state.source === "codex" &&
+      !this.catalogOptions.codexAdapter &&
+      state.status === "unavailable" &&
+      state.reason === "endpoint-unavailable"
+    )
+      return { ...state, reason: "disabled" };
     // The portable core starts the supported Claude grant flow at ungranted.
     // In this build the adapter is optional. Reflect the actual integration
     // status from the first observation, without fabricating any revision.

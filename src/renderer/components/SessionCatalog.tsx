@@ -2,8 +2,17 @@
  * Read-only project catalog. Each source has a local intent fence and accepts
  * only current view data with a newer trusted revision. The catalog never
  * receives project paths, changes membership or chooses a message recipient.
+ *
+ * Codex rows (P3) additionally show the native-evidence kind and relation the
+ * trusted service verified. A parent is shown as locatable only when that
+ * exact opaque key is a loaded row of the same list; otherwise the row says
+ * the parent is not loaded or unknown. Nothing is guessed from labels, times
+ * or order, and run state is always unknown. Codex wording distinguishes the
+ * end of one bounded index query from budget, paging changes, an unverified
+ * component and a lost connection, and never claims the whole history.
  */
 import { useEffect, useRef, useState, type RefObject } from "react";
+import { flushSync } from "react-dom";
 import {
   CATALOG_SOURCES,
   type Archived,
@@ -11,6 +20,8 @@ import {
   type CatalogInvalidation,
   type CatalogPage,
   type CatalogRow,
+  type CodexCatalogRow,
+  type CodexRowKind,
   type OpenCatalogOutcome,
   type Source,
   type SourceState,
@@ -29,6 +40,10 @@ type Observation = {
   observedAt: string | null;
   continuation: string | null;
   selected: string | null;
+  /** A loaded parent of this source that a locate found hidden by the
+   * filter. Part of the observation, so it is cleared with it (invalidation,
+   * lock, refresh, revoke, a new view) and never by another source. */
+  hiddenParent: string | null;
   error: string;
 };
 type ObservationEvent =
@@ -44,7 +59,9 @@ type ObservationEvent =
   | { type: "page"; intent: number; page: CatalogPage }
   | { type: "invalidate"; state: SourceState }
   | { type: "error"; intent: number; error: WorkbenchError }
-  | { type: "select"; key: string };
+  | { type: "select"; key: string }
+  | { type: "locate"; key: string }
+  | { type: "locate-hidden"; key: string };
 
 export function emptyObservation(state: SourceState): Observation {
   return {
@@ -58,6 +75,7 @@ export function emptyObservation(state: SourceState): Observation {
     observedAt: null,
     continuation: null,
     selected: null,
+    hiddenParent: null,
     error: "",
   };
 }
@@ -197,6 +215,17 @@ export function reduceObservation(
             selected: observation.selected === event.key ? null : event.key,
           }
         : observation;
+    case "locate":
+      // Jumping to a loaded parent selects it and never toggles it off. A key
+      // that is not a loaded row of this source changes nothing.
+      return observation.rows.some(({ key }) => key === event.key)
+        ? { ...observation, selected: event.key, hiddenParent: null }
+        : observation;
+    case "locate-hidden":
+      // Only a parent that is a loaded row of this observation is hinted.
+      return observation.rows.some(({ key }) => key === event.key)
+        ? { ...observation, hiddenParent: event.key }
+        : observation;
   }
 }
 
@@ -207,6 +236,7 @@ const sourceNames: Record<Source, string> = {
   "kimi-work": "Kimi Work",
 };
 const reasons: Record<NonNullable<SourceState["reason"]>, string> = {
+  disabled: "此版本默认关闭 Codex 读取",
   "not-integrated": "读取入口尚未接入",
   "endpoint-unavailable": "官方读取端点不可用",
   "sdk-unavailable": "官方 SDK 不可用",
@@ -225,6 +255,42 @@ const reasons: Record<NonNullable<SourceState["reason"]>, string> = {
   "source-error": "来源读取失败",
   "service-unavailable": "本地项目服务不可用",
 };
+/** Codex-specific meanings where the shared wording would mislead. */
+const codexReasons: Partial<
+  Record<NonNullable<SourceState["reason"]>, string>
+> = {
+  "endpoint-unavailable": "无法确认固定的官方组件与版本，未读取",
+  "scope-unverified": "无法验证项目目录、默认资料目录或已有索引",
+  budget: "已达到本次查询上限，未加载更多",
+};
+const kindLabels: Record<CodexRowKind, string> = {
+  session: "会话",
+  fork: "分叉",
+  child: "子 Agent",
+  unknown: "类型未知",
+};
+const scopeNotes: Partial<Record<Source, string>> = {
+  "claude-code": "按 Claude SDK 的目录分类。",
+  codex:
+    "官方索引中工作目录完全相同的会话。运行状态未知，不显示实时活动或发送能力。",
+};
+const grantLabels: Partial<Record<Source, string>> = {
+  "claude-code": "允许读取根会话",
+  codex: "允许读取 Codex 会话",
+};
+const listLabels: Partial<Record<Source, string>> = {
+  "claude-code": "已加载的根会话",
+  codex: "已加载的 Codex 会话",
+};
+const emptyTexts: Partial<Record<Source, string>> = {
+  "claude-code": "这次查询没有返回可展示的根会话，历史完整性未证。",
+  codex: "这次索引查询没有返回可展示的会话，历史完整性未证。",
+};
+
+function isCodexRow(row: CatalogRow): row is CodexCatalogRow {
+  return "kind" in row;
+}
+
 const archivedLabels: Record<Archived, string> = {
   yes: "已归档",
   no: "未归档",
@@ -242,7 +308,7 @@ type View = {
 };
 type Filter = Archived | "all";
 
-function statusText(observation: Observation): string {
+function statusText(observation: Observation, source: Source): string {
   if (observation.operation === "grant") return "等待授权确认";
   if (observation.operation === "revoke") return "正在撤回读取权限";
   if (observation.operation === "refresh" || observation.operation === "next")
@@ -254,7 +320,15 @@ function statusText(observation: Observation): string {
     (state.status === "idle" || state.status === "partial")
   )
     return "读取权限已失效";
-  if (state.reason) return reasons[state.reason];
+  if (source === "codex" && state.reason === "partial-coverage")
+    return observation.continuation
+      ? "已加载部分索引结果，可继续加载"
+      : "本次索引查询已结束（范围有限，不代表全部历史）";
+  if (state.reason)
+    return (
+      (source === "codex" ? codexReasons[state.reason] : undefined) ??
+      reasons[state.reason]
+    );
   switch (state.status) {
     case "ungranted":
       return "尚未允许读取";
@@ -280,6 +354,7 @@ export function SessionCatalog({
   const [view, setView] = useState<View | null>(null);
   const [openError, setOpenError] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
+  const rowButtons = useRef(new Map<string, HTMLButtonElement>());
 
   function publish(next: View) {
     current.current = next;
@@ -429,6 +504,24 @@ export function SessionCatalog({
       apply(active, source, { type: "error", intent, error: result.error });
   }
 
+  /** Select and focus the loaded parent row of the same list, if visible. */
+  function locate(active: View, source: Source, parentKey: string) {
+    const latest = current.current?.sources.get(source);
+    const parent = latest?.rows.find(({ key }) => key === parentKey);
+    if (!parent) return;
+    if (filter !== "all" && parent.archived !== filter) {
+      // Report it instead of selecting an invisible row (bound to this view
+      // and source by apply's guards, cleared with this observation).
+      apply(active, source, { type: "locate-hidden", key: parentKey });
+      return;
+    }
+    // Commit the selection before moving focus to the exact parent button.
+    flushSync(() => apply(active, source, { type: "locate", key: parentKey }));
+    const button = rowButtons.current.get(parentKey);
+    button?.focus();
+    button?.scrollIntoView({ block: "nearest" });
+  }
+
   return (
     // Identify this open view for same-view acceptance. The token is already
     // issued to this document by openCatalog and contains no vendor data.
@@ -438,7 +531,7 @@ export function SessionCatalog({
       data-catalog-view-id={view?.id}
     >
       <h2>会话目录</h2>
-      <p className="catalog-note">按 Claude SDK 的目录分类，完整性未证。</p>
+      <p className="catalog-note">只读显示已授权来源的元数据，完整性未证。</p>
       {!view && (
         <p role={openError ? "alert" : "status"}>
           {openError || "正在打开会话目录…"}
@@ -461,8 +554,9 @@ export function SessionCatalog({
             const visibleRows = rows.filter(
               (row) => filter === "all" || row.archived === filter,
             );
+            const grantLabel = grantLabels[source];
             const allow =
-              source === "claude-code" &&
+              grantLabel !== undefined &&
               !authorized &&
               (state.status !== "unavailable" ||
                 state.reason === "scope-unverified") &&
@@ -475,8 +569,11 @@ export function SessionCatalog({
                   <div>
                     <h3>{sourceNames[source]}</h3>
                     <p className="catalog-note" role="status">
-                      {statusText(observation)}
+                      {statusText(observation, source)}
                     </p>
+                    {scopeNotes[source] && state.status !== "unavailable" && (
+                      <p className="catalog-note">{scopeNotes[source]}</p>
+                    )}
                   </div>
                   <div className="catalog-actions">
                     {allow && (
@@ -484,7 +581,7 @@ export function SessionCatalog({
                         type="button"
                         onClick={() => void authorize(view, source, true)}
                       >
-                        允许读取根会话
+                        {grantLabel}
                       </button>
                     )}
                     {authorized && (
@@ -513,6 +610,17 @@ export function SessionCatalog({
                     {observation.error}
                   </p>
                 )}
+                {observation.hiddenParent !== null &&
+                  rows.some(
+                    ({ key, archived }) =>
+                      key === observation.hiddenParent &&
+                      filter !== "all" &&
+                      archived !== filter,
+                  ) && (
+                    <p className="catalog-note" role="status">
+                      父会话已加载，但被当前筛选隐藏。切换到“全部”后可定位。
+                    </p>
+                  )}
                 {coverage && (
                   <div className="catalog-observation">
                     <div className="catalog-observation-head">
@@ -556,15 +664,24 @@ export function SessionCatalog({
                       )}
                     </div>
                     {rows.length === 0 ? (
-                      <p>这次查询没有返回可展示的根会话，历史完整性未证。</p>
+                      <p>
+                        {emptyTexts[source] ?? "这次查询没有返回可展示的会话。"}
+                      </p>
                     ) : visibleRows.length === 0 ? (
                       <p>已加载记录中没有符合此筛选的会话。</p>
                     ) : (
-                      <ul className="catalog-roots" aria-label="已加载的根会话">
+                      <ul
+                        className="catalog-roots"
+                        aria-label={listLabels[source] ?? "已加载的会话"}
+                      >
                         {visibleRows.map((row) => (
                           <li key={row.key}>
                             <button
                               type="button"
+                              ref={(node) => {
+                                if (node) rowButtons.current.set(row.key, node);
+                                else rowButtons.current.delete(row.key);
+                              }}
                               aria-pressed={observation.selected === row.key}
                               onClick={() =>
                                 apply(view, source, {
@@ -584,7 +701,21 @@ export function SessionCatalog({
                                 <span>更新时间未知</span>
                               )}
                               <span>{archivedLabels[row.archived]}</span>
+                              {isCodexRow(row) && (
+                                <span className="catalog-kind">
+                                  {kindLabels[row.kind]}
+                                </span>
+                              )}
                             </button>
+                            {isCodexRow(row) && (
+                              <CodexRelation
+                                row={row}
+                                rows={rows}
+                                onLocate={(parentKey) =>
+                                  locate(view, source, parentKey)
+                                }
+                              />
+                            )}
                           </li>
                         ))}
                       </ul>
@@ -606,5 +737,47 @@ export function SessionCatalog({
         </ul>
       )}
     </section>
+  );
+}
+
+/**
+ * The verified relation of one Codex row. Only a parentKey that names a
+ * loaded row of this same list becomes a locate action; a reserved key whose
+ * parent has not arrived reads "not loaded", and contradictions, self
+ * references and cycles arrive from the service as parent-unknown.
+ */
+function CodexRelation({
+  row,
+  rows,
+  onLocate,
+}: {
+  row: CodexCatalogRow;
+  rows: CatalogRow[];
+  onLocate: (parentKey: string) => void;
+}) {
+  if (row.relation === "none") return null;
+  if (row.relation === "parent-unknown")
+    return (
+      <span className="catalog-relation">
+        {row.kind === "child" ? "父会话未知" : "关系未知"}
+      </span>
+    );
+  const forked = row.relation === "forked-from";
+  const parent = rows.find(({ key }) => key === row.parentKey);
+  if (!parent || row.parentKey === null)
+    return (
+      <span className="catalog-relation">
+        {forked ? "来源会话未加载" : "父会话未加载"}
+      </span>
+    );
+  const parentKey = row.parentKey;
+  return (
+    <button
+      type="button"
+      className="catalog-relation catalog-locate"
+      onClick={() => onLocate(parentKey)}
+    >
+      {forked ? "定位来源会话" : "定位父会话"} {parent.displayLabel}
+    </button>
   );
 }

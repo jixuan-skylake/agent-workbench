@@ -15,8 +15,12 @@ export type Source = (typeof CATALOG_SOURCES)[number];
 export type R<T> = Promise<Result<T>>;
 export type Archived = "yes" | "no" | "unknown";
 
+// "disabled" is published only by main for a source whose reader is
+// deliberately not wired in this build (Codex by default). The portable core
+// never produces it, and it is valid only with the "unavailable" status.
 const reasonsByStatus = {
   unavailable: [
+    "disabled",
     "not-integrated",
     "endpoint-unavailable",
     "sdk-unavailable",
@@ -44,7 +48,12 @@ export type SourceReason = Exclude<
   SourceStatusReasons[SourceStatus][number],
   null
 >;
-export type UnavailableReason = SourceStatusReasons["unavailable"][number];
+/** Unavailable causes a trusted port or the core may report. "disabled" is
+ * publish-only (main, initial observation) and is never a failure cause. */
+export type UnavailableReason = Exclude<
+  SourceStatusReasons["unavailable"][number],
+  "disabled"
+>;
 export type CatalogFailureReason =
   | UnavailableReason
   | "capture-locked"
@@ -59,12 +68,38 @@ export type SourceState = {
   };
 }[SourceStatus];
 
-export interface CatalogRow {
+/** The Claude row is unchanged: an opaque key, a short label, time, archive. */
+export interface ClaudeCatalogRow {
   key: string;
   displayLabel: string;
   updatedAt: string | null;
   archived: Archived;
 }
+
+/**
+ * Codex rows add a native-evidence classification. "session" means a non
+ * sub-agent thread whose fork status is unproven (never "independent root");
+ * "unknown" covers contradictions, self references, cycles and unrecognized
+ * sources. parentKey is an opaque key for a loaded or reserved parent and is
+ * never the vendor's thread id.
+ */
+export const CODEX_ROW_KINDS = ["session", "fork", "child", "unknown"] as const;
+export type CodexRowKind = (typeof CODEX_ROW_KINDS)[number];
+export const CODEX_ROW_RELATIONS = [
+  "none",
+  "forked-from",
+  "parent",
+  "parent-unknown",
+] as const;
+export type CodexRowRelation = (typeof CODEX_ROW_RELATIONS)[number];
+
+export interface CodexCatalogRow extends ClaudeCatalogRow {
+  kind: CodexRowKind;
+  relation: CodexRowRelation;
+  parentKey: string | null;
+}
+
+export type CatalogRow = ClaudeCatalogRow | CodexCatalogRow;
 
 /** Each page balances its raw rows against excluded, duplicate and visible rows. */
 export interface CatalogCoverage {
@@ -152,7 +187,10 @@ function isSequence(value: unknown): value is number {
 export function catalogFailureReason(reason: unknown): CatalogFailureReason {
   if (reason === "capture-locked") return reason;
   return (
-    reasonsByStatus.unavailable.find((entry) => entry === reason) ??
+    reasonsByStatus.unavailable.find(
+      (entry): entry is UnavailableReason =>
+        entry !== "disabled" && entry === reason,
+    ) ??
     reasonsByStatus.interrupted.find((entry) => entry === reason) ??
     "source-error"
   );
@@ -246,6 +284,81 @@ export function validateReadCatalog(input: unknown): Result<ReadCatalog> {
         }
       );
     }
+  });
+}
+
+const claudeRowKeys = ["key", "displayLabel", "updatedAt", "archived"];
+const codexRowKeys = [...claudeRowKeys, "kind", "relation", "parentKey"];
+// The catalog labels rows as "<first 8 hex of the id> · <ordinal>". Only this
+// prefix of a native id may be shown; a complete id never matches.
+const displayLabelPattern = /^[0-9a-f]{8} · [1-9][0-9]{0,5}$/;
+
+/** Allowed (kind, relation, has parent key) triples for a Codex row. */
+const codexRelations: ReadonlyArray<
+  readonly [CodexRowKind, CodexRowRelation, boolean]
+> = [
+  ["session", "none", false],
+  ["fork", "forked-from", true],
+  ["child", "parent", true],
+  ["child", "parent-unknown", false],
+  ["unknown", "parent-unknown", false],
+];
+
+export function isCatalogTimestamp(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 27 &&
+    Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString() === value
+  );
+}
+
+/**
+ * Strict per-source row DTO check for any consumer of published pages. A
+ * Claude row must have exactly its four original fields. A Codex row must have
+ * exactly seven, a lane-derived archive value, a time, and a coherent
+ * classification. Other sources publish no rows.
+ */
+export function validateCatalogRow(
+  input: unknown,
+  source: Source,
+): Result<CatalogRow> {
+  return validate<CatalogRow>(() => {
+    if (source !== "claude-code" && source !== "codex") return;
+    const record = readCatalogFields(
+      input,
+      source === "codex" ? codexRowKeys : claudeRowKeys,
+    );
+    if (!record) return;
+    const { key, displayLabel, updatedAt, archived } = record;
+    if (
+      !isCatalogUuid(key) ||
+      typeof displayLabel !== "string" ||
+      !displayLabelPattern.test(displayLabel) ||
+      (archived !== "yes" && archived !== "no" && archived !== "unknown") ||
+      (updatedAt !== null && !isCatalogTimestamp(updatedAt))
+    )
+      return;
+    const base: ClaudeCatalogRow = { key, displayLabel, updatedAt, archived };
+    if (source === "claude-code") return base;
+
+    const { kind, relation, parentKey } = record;
+    if (updatedAt === null || archived === "unknown") return;
+    // UUID syntax is case-insensitive, so a self edge is also rejected when the
+    // two spellings differ only in letter case. This tightens only the self
+    // check; key casing is otherwise accepted as before.
+    if (
+      parentKey !== null &&
+      (!isCatalogUuid(parentKey) ||
+        parentKey.toLowerCase() === key.toLowerCase())
+    )
+      return;
+    const allowed = codexRelations.find(
+      ([k, r, hasParent]) =>
+        k === kind && r === relation && hasParent === (parentKey !== null),
+    );
+    if (!allowed) return;
+    return { ...base, kind: allowed[0], relation: allowed[1], parentKey };
   });
 }
 
