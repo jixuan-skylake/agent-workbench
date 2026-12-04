@@ -24,9 +24,11 @@
  * - Directory strings are compared exactly. Nothing here calls path.resolve or
  *   realpath to turn a relative, non-normalized, parent or worktree spelling
  *   into the authorized directory.
- * - Raw JSON can include names and previews in memory. The projector reads
- *   only id, cwd, ephemeral, updatedAt, source, forkedFromId and parentThreadId
- *   from a thread and discards the rest. sessionId is not a root.
+ * - The raw response can briefly hold names, previews and session file paths
+ *   in memory. The projector discards these extra fields. It reads only id,
+ *   cwd, ephemeral, updatedAt, source, forkedFromId and parentThreadId from
+ *   each thread. It checks cwd against the bound project directory, distinct
+ *   from the session file path. sessionId is not a root.
  * - Notifications are classified from `method` alone; `params` is never read
  *   because a configWarning body can contain configuration paths or values.
  * - Error replies require a string message but only the numeric code affects

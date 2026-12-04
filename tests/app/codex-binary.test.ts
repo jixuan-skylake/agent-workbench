@@ -135,6 +135,7 @@ describe("identity gate", () => {
   });
 
   it("uses only the signature verifier, without sampling unrelated processes", async () => {
+    execute.mockClear();
     const { system } = fakeSystem();
     const native = createCodexSystem();
     const gate = new CodexComponentGate(
