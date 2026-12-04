@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createCodexSystem,
   type CodexComponent,
@@ -48,6 +48,13 @@ import {
   type CodexChild,
   type CodexTimeouts,
 } from "../../src/main/codex-catalog-client.js";
+
+// Keep the real filesystem. Only the partial-allocation test scripts the two
+// mkdtemp results, without adding a production option for failure injection.
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, mkdtemp: vi.fn(fs.mkdtemp) };
+});
 
 const fixture = fileURLToPath(
   new URL("../fixtures/fake-codex-helper.mjs", import.meta.url),
@@ -1123,6 +1130,18 @@ class StubChild extends EventEmitter {
 
 const readyStartup = `${JSON.stringify({ appServerVersion: version, configRequirements: { requirements: null } })}\n`;
 
+function initializedReply(codexHome: string) {
+  return {
+    id: 0,
+    result: {
+      codexHome,
+      platformFamily: "unix",
+      platformOs: "macos",
+      userAgent: `fake/${version}`,
+    },
+  };
+}
+
 /** A spawn that answers like the pinned binary, with hooks per process. */
 function stubSpawn(hooks: {
   preflight?: (child: StubChild) => void;
@@ -1150,21 +1169,264 @@ function stubSpawn(hooks: {
     const child: StubChild = new StubChild((frame) => {
       if (hooks.server) return hooks.server(child, frame, options.env);
       if (frame.method === "initialize")
-        child.line({
-          id: frame.id,
-          result: {
-            codexHome: options.env.CODEX_HOME,
-            platformFamily: "unix",
-            platformOs: "macos",
-            userAgent: `fake/${version}`,
-          },
-        });
+        child.line(initializedReply(options.env.CODEX_HOME!));
       if (frame.method === "thread/list")
         child.line({ id: frame.id, result: { data: [], nextCursor: "c1" } });
     }).exitOnEof();
     return child as unknown as CodexChild;
   };
 }
+
+describe("server pipe failures and the initialize boundary", () => {
+  for (const pipe of ["stdin", "stdout", "stderr"] as const) {
+    for (const stage of ["initialize", "thread/list", "idle"] as const) {
+      it(`handles asynchronous ${pipe} failure during ${stage} exactly once`, async () => {
+        const reached = Promise.withResolvers<StubChild>();
+        const w = await world({
+          timeouts: { initialize: 500, page: 500 },
+          spawn: stubSpawn({
+            server(child, frame, env) {
+              // Leave the selected request outstanding. Emit the error from
+              // outside write(), where a synchronous try/catch cannot help.
+              if (frame.method === stage) return reached.resolve(child);
+              if (frame.method === "initialize")
+                child.line(initializedReply(env.CODEX_HOME!));
+              if (frame.method === "thread/list") {
+                child.line({
+                  id: frame.id,
+                  result: { data: [], nextCursor: "c1" },
+                });
+                reached.resolve(child);
+              }
+            },
+          }),
+        });
+        const session = new AbortController().signal;
+        const pending = w.page(await w.scope(), session);
+        const child = await reached.promise;
+        if (stage === "idle") expect((await pending).ok).toBe(true);
+        const fail = () => child[pipe].emit("error", new Error(secret));
+        expect(fail).not.toThrow();
+        if (stage !== "idle") {
+          const result = await pending;
+          expect(result).toMatchObject({
+            ok: false,
+            error: { reason: "transport-lost" },
+          });
+          expect(JSON.stringify(result)).not.toContain(secret);
+        }
+        expect(fail).not.toThrow();
+        expect(w.lost).toEqual(
+          stage === "idle" ? [{ session, reason: "transport-lost" }] : [],
+        );
+        expect(await w.client.close()).toEqual({ exitObserved: true });
+      });
+    }
+  }
+
+  it("ignores late pipe errors after an expected stop", async () => {
+    let server: StubChild | undefined;
+    const spawn = stubSpawn({});
+    const w = await world({
+      spawn: (file, args, options) => {
+        const child = spawn(file, args, options);
+        if (!args.includes("--print-startup-config"))
+          server = child as unknown as StubChild;
+        return child;
+      },
+    });
+    expect(
+      (await w.page(await w.scope(), new AbortController().signal)).ok,
+    ).toBe(true);
+    expect(await w.client.close()).toEqual({ exitObserved: true });
+    for (const pipe of ["stdout", "stdin", "stderr"] as const)
+      expect(() =>
+        server![pipe].emit("error", new Error(secret)),
+      ).not.toThrow();
+    expect(w.lost).toEqual([]);
+  });
+
+  for (const [trailing, reason] of [
+    [
+      JSON.stringify({ method: "configWarning", params: { summary: secret } }),
+      "source-error",
+    ],
+    ["{", "invalid-response"],
+  ] as const) {
+    it(`preserves ${reason} after an initialize response in the same chunk`, async () => {
+      const frames: unknown[] = [];
+      const w = await world({
+        spawn: stubSpawn({
+          server(child, frame, env) {
+            frames.push(frame.method);
+            if (frame.method === "initialize") {
+              const reply = initializedReply(env.CODEX_HOME!);
+              child.stdout.write(`${JSON.stringify(reply)}\n${trailing}\n`);
+              child.stdin.emit("error", new Error(secret));
+            }
+          },
+        }),
+      });
+      const answer = await w.page(
+        await w.scope(),
+        new AbortController().signal,
+      );
+      expect(answer).toMatchObject({ ok: false, error: { reason } });
+      expect(JSON.stringify(answer)).not.toContain(secret);
+      expect(frames).toEqual(["initialize"]);
+      expect(w.lost).toEqual([]);
+    });
+  }
+});
+
+/** Hold the first preflight past EOF until the test supplies its actual exit. */
+async function heldPreflight(timeouts?: Partial<CodexTimeouts>) {
+  const running = Promise.withResolvers<StubChild>();
+  const launched: string[] = [];
+  const w = await world({
+    timeouts,
+    spawn: stubSpawn({
+      launched,
+      preflight(child) {
+        if (launched.length > 1) return child.finish(readyStartup);
+        child.stdin.removeAllListeners("finish");
+        running.resolve(child);
+      },
+    }),
+  });
+  const scope = await w.scope();
+  const first = new AbortController();
+  const original = w.page(scope, first.signal);
+  const child = await running.promise;
+  return { w, scope, original, first, child, launched };
+}
+
+describe("cancelled launch handoff and private directories", () => {
+  it("rejects a failed preflight input pipe even if valid output follows", async () => {
+    const w = await world({
+      spawn: stubSpawn({
+        preflight(child) {
+          child.stdin.emit("error", new Error(secret));
+          child.finish(readyStartup);
+        },
+      }),
+    });
+    expect(
+      await w.page(await w.scope(), new AbortController().signal),
+    ).toMatchObject({
+      ok: false,
+      error: { reason: "scope-unverified" },
+    });
+    expect(w.spawns).toHaveLength(1);
+  });
+
+  for (const action of [
+    "continue",
+    "abort",
+    "close",
+    "profile-change",
+  ] as const) {
+    it(`reserves a single successor during preflight shutdown: ${action}`, async () => {
+      const { w, scope, original, first, child, launched } =
+        await heldPreflight();
+      first.abort();
+      const next = new AbortController();
+      let settled = false;
+      const waiting = w.page(scope, next.signal).finally(() => {
+        settled = true;
+      });
+      expect(await w.page(scope, new AbortController().signal)).toMatchObject({
+        ok: false,
+        error: { reason: "service-unavailable" },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(launched).toEqual(["preflight"]);
+      expect.soft(settled).toBe(false);
+      if (action === "abort") next.abort();
+      const closing = action === "close" ? w.client.close() : undefined;
+      if (action === "profile-change") {
+        await rename(w.codexHome, join(w.home, "previous"));
+        await mkdir(w.codexHome);
+        await writeFile(join(w.codexHome, "state_5.sqlite"), "");
+      }
+      child.emit("exit", 0, null);
+      expect(await original).toMatchObject({
+        ok: false,
+        error: { reason: "service-unavailable" },
+      });
+      if (closing) expect(await closing).toEqual({ exitObserved: true });
+      const answer = await waiting;
+      if (action === "continue") {
+        expect(answer.ok).toBe(true);
+        expect(launched).toEqual(["preflight", "preflight", "server"]);
+        // The successful preflight's directories belong to its live server.
+        const { cwd, env } = w.spawns[2]!.options;
+        expect((await lstat(cwd)).isDirectory()).toBe(true);
+        expect((await lstat(env.TMPDIR!)).isDirectory()).toBe(true);
+      } else {
+        const reason =
+          action === "profile-change"
+            ? "scope-unverified"
+            : "service-unavailable";
+        expect(answer).toMatchObject({ ok: false, error: { reason } });
+        expect(launched).toEqual(["preflight"]);
+      }
+      expect(w.lost).toEqual([]);
+    });
+  }
+
+  it("keeps an unconfirmed preflight and removes only its empty directory on late exit", async () => {
+    const { w, scope, original, first, child, launched } = await heldPreflight({
+      eof: 30,
+      term: 30,
+      kill: 30,
+    });
+    const { cwd, env } = w.spawns[0]!.options;
+    const retained = join(env.TMPDIR!, "synthetic-content");
+    await writeFile(retained, "keep");
+    first.abort();
+    const next = w.page(scope, new AbortController().signal);
+    expect((await original).ok).toBe(false);
+    expect(await next).toMatchObject({
+      ok: false,
+      error: { reason: "service-unavailable" },
+    });
+    expect(child.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect((await lstat(cwd)).isDirectory()).toBe(true);
+    expect(launched).toEqual(["preflight"]);
+    child.emit("exit", null, "SIGKILL");
+    await expect
+      .poll(() =>
+        lstat(cwd).then(
+          () => true,
+          (error) => error.code,
+        ),
+      )
+      .toBe("ENOENT");
+    expect(await readFile(retained, "utf8")).toBe("keep");
+  });
+
+  it("removes the private cwd if creating TMPDIR fails", async () => {
+    const w = await world({ spawn: stubSpawn({}) });
+    const scope = await w.scope();
+    const cwd = await mkdtemp(join(w.work, "codex-cwd-"));
+    // Supply a real empty first directory and fail only the second allocation.
+    const allocate = vi
+      .mocked(mkdtemp)
+      .mockResolvedValueOnce(cwd)
+      .mockRejectedValueOnce(new Error("synthetic allocation failure"));
+    try {
+      expect(await w.page(scope, new AbortController().signal)).toMatchObject({
+        ok: false,
+        error: { reason: "scope-unverified" },
+      });
+      expect(w.spawns).toEqual([]);
+      await expect.poll(() => readdir(w.work)).toEqual([]);
+    } finally {
+      allocate.mockReset();
+    }
+  });
+});
 
 describe("cancellation and publication races (P2 R1)", () => {
   for (const action of ["close", "abort"] as const) {

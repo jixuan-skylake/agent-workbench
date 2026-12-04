@@ -13,13 +13,14 @@
  * bounded (1 MiB per line, 64 frames and 32 other notifications per request,
  * 1 MiB of stderr in total, which is counted and discarded), parsed by the
  * pure P1 classifier and projector, and released immediately. Nothing raw is
- * logged, stored or sent over IPC; configWarning params, error messages,
- * previews, names, paths and turns are never read.
+ * logged, stored or sent over IPC. The classifier checks only the type of
+ * an error's message. It ignores configWarning params, and the projector
+ * skips previews, names, paths and turns.
  *
  * Lifecycle and boundaries:
  * - Production default is closed (`enabled` false): prepareSource reports
- *   not-integrated and nothing is inspected or started. Enabling is a later,
- *   separately approved step; tests enable it with synthetic fakes only.
+ *   not-integrated and nothing is inspected or started. The trusted host can
+ *   also enable a synthetic client or a single-project G3 candidate.
  * - At most one owned process at a time (startup check or server). Pages of
  *   one read session (the catalog's stable session AbortSignal) reuse one
  *   server; any other session is refused while a healthy reader exists and is
@@ -220,8 +221,6 @@ class OwnedProcess {
     child.on("error", () => {
       if (child.pid === undefined) this.#exited({ code: null, signal: null });
     });
-    // EPIPE after the process ended; the exit event decides everything.
-    child.stdin?.on("error", () => {});
   }
 
   get exited(): boolean {
@@ -326,16 +325,22 @@ class DiagnosticOutput {
   #listener?: () => void;
 
   constructor(owned: OwnedProcess) {
-    const { stdout, stderr } = owned.child;
+    const { stdin, stdout, stderr } = owned.child;
+    const fail = () => {
+      if (this.#failed) return;
+      this.#failed = true;
+      if (!owned.stopping) void owned.stop();
+      this.#listener?.();
+    };
+    // A pipe can fail independently of the process, including during EOF.
+    // Keep listeners on every available pipe even if another one is missing.
+    stdin?.on("error", fail);
+    stdout?.on("error", fail);
+    stderr?.on("error", fail);
     if (!stdout || !stderr) {
       this.#failed = true;
       return;
     }
-    const fail = () => {
-      this.#failed = true;
-      void owned.stop();
-      this.#listener?.();
-    };
     const ended = () => {
       this.#ended++;
       this.#listener?.();
@@ -351,8 +356,6 @@ class DiagnosticOutput {
     });
     stdout.on("end", ended);
     stderr.on("end", ended);
-    stdout.on("error", fail);
-    stderr.on("error", fail);
   }
 
   /** Both streams reached their end within budget. */
@@ -414,6 +417,13 @@ class CodexHelper {
     private readonly timeouts: CodexTimeouts,
     private readonly lost: (reason: CatalogFailureReason) => void,
   ) {
+    // ChildProcess error and synchronous write failures do not cover stream
+    // errors. Keep these handlers through shutdown: terminate() records only
+    // the first cause and only the process exit releases the owned handle.
+    const lostPipe = () => this.fail("transport-lost");
+    owned.child.stdin?.on("error", lostPipe);
+    owned.child.stdout?.on("error", lostPipe);
+    owned.child.stderr?.on("error", lostPipe);
     owned.child.stdout?.on("data", (chunk) => this.#stdout(chunk));
     owned.child.stderr?.on("data", (chunk) => {
       this.#stderrBytes += chunk.length;
@@ -443,7 +453,10 @@ class CodexHelper {
     const allowed =
       this.state === "ready" || (this.state === "starting" && id === 0);
     if (!allowed)
-      return Promise.resolve({ ok: false, reason: "transport-lost" });
+      return Promise.resolve({
+        ok: false,
+        reason: this.endReason ?? "transport-lost",
+      });
     if (this.#inflight)
       return Promise.resolve({ ok: false, reason: "source-error" });
     clearTimeout(this.#idle);
@@ -587,7 +600,7 @@ export class CodexCatalogClient {
   readonly #started = new WeakSet<AbortSignal>();
   #closed = false;
   /** Synchronous reservation while one session is being admitted/launched. */
-  #launching?: AbortSignal;
+  #launching?: { session: AbortSignal; released: Promise<void> };
   #active?: OwnedProcess;
   #helper?: CodexHelper;
   #lost?: CodexSessionLostListener;
@@ -619,7 +632,7 @@ export class CodexCatalogClient {
     this.#lost = listener;
   }
 
-  /** Grant preparation: metadata only, never starts a process. */
+  /** No Codex helper here. Component verification may run system tools. */
   async prepareSource(
     project: ProjectScope,
     signal: AbortSignal,
@@ -656,7 +669,7 @@ export class CodexCatalogClient {
     };
   }
 
-  /** Scope check before and after every catalog read: metadata only. */
+  /** Recheck component and profile identities before and after each read. */
   async verifyScope(
     scope: CodexBoundScope,
   ): Promise<CatalogFailureReason | null> {
@@ -682,19 +695,31 @@ export class CodexCatalogClient {
     if (!helper || helper.session !== session) {
       // A session whose server is gone must not replay its vendor cursor.
       if (this.#started.has(session)) return failure("transport-lost");
-      // Reserve synchronously so two sessions can never both pass admission.
-      if (this.#launching) return failure("service-unavailable");
-      this.#launching = session;
+      // Only a cancelled launch can yield its slot. Reserve synchronously
+      // before waiting so no second live successor can pass admission.
+      const previous = this.#launching;
+      if (previous && !previous.session.aborted)
+        return failure("service-unavailable");
+      const { promise: released, resolve } = Promise.withResolvers<void>();
+      const reservation = { session, released };
+      this.#launching = reservation;
       try {
-        if (!(await this.#admit())) return failure("service-unavailable");
-        if (this.#closed || session.aborted || this.#active)
+        if (!(await this.#admit(previous?.released)))
+          return failure("service-unavailable");
+        if (
+          this.#closed ||
+          session.aborted ||
+          this.#launching !== reservation ||
+          this.#active
+        )
           return failure("service-unavailable");
         this.#started.add(session);
         const launched = await this.#launch(scope, session);
         if (!launched.ok) return launched;
         helper = launched.value;
       } finally {
-        this.#launching = undefined;
+        if (this.#launching === reservation) this.#launching = undefined;
+        resolve();
       }
     } else if (helper.state !== "ready") {
       return failure("transport-lost");
@@ -795,7 +820,7 @@ export class CodexCatalogClient {
       : null;
   }
 
-  /** Full scope verification from metadata; never starts a process. */
+  /** Verify the scope without a Codex helper. The gate may run system tools. */
   async #inspect(
     scope: CodexBoundScope,
   ): Promise<
@@ -849,7 +874,20 @@ export class CodexCatalogClient {
    * never killed; a stopping one is awaited through its own barrier; a handle
    * that never reported exit keeps admission closed.
    */
-  async #admit(): Promise<boolean> {
+  async #admit(previous?: Promise<void>): Promise<boolean> {
+    if (previous) {
+      // Abort can arrive before the old launch has even entered stop().
+      // Wait for its finally, bounded even if a metadata lookup stalls.
+      // Release alone is insufficient: an unconfirmed child still blocks.
+      const released = await new Promise<boolean>((resolve) => {
+        const limit = timer(this.#timeouts.preflight, () => resolve(false));
+        void previous.then(() => {
+          clearTimeout(limit);
+          resolve(true);
+        });
+      });
+      if (!released) return false;
+    }
     const active = this.#active;
     if (!active || active.exited) return true;
     if (active.unconfirmed || !active.stopping) return false;
@@ -878,11 +916,13 @@ export class CodexCatalogClient {
       overlaps(codexHome, canonicalRoot)
     )
       return null;
+    let cwd: string | undefined;
     try {
-      const cwd = await mkdtemp(join(canonicalRoot, "codex-cwd-"));
+      cwd = await mkdtemp(join(canonicalRoot, "codex-cwd-"));
       const tmp = await mkdtemp(join(canonicalRoot, "codex-tmp-"));
       return { cwd, tmp };
     } catch {
+      if (cwd) await rmdir(cwd).catch(() => {});
       return null;
     }
   }
@@ -960,7 +1000,7 @@ export class CodexCatalogClient {
     // each spawn (and after each await) the launch re-checks that it is still
     // the exact reserved, live, open launch; otherwise it creates nothing.
     const cancelled = () =>
-      this.#closed || session.aborted || this.#launching !== session;
+      this.#closed || session.aborted || this.#launching?.session !== session;
     const inspected = await this.#inspect(scope);
     if (!inspected.ok) return failure(inspected.reason);
     if (cancelled()) return failure("service-unavailable");
@@ -979,11 +1019,16 @@ export class CodexCatalogClient {
     });
 
     // 1. Strict startup-config check (its own process, its own exit).
+    // A successful check passes both directories on to the server. Only
+    // a failed check that still owns a live process delegates cleanup to exit.
+    let cleanupOnExit = false;
     const preflight = this.#own(
       codexPreflightArgv(codexHome),
       dirs,
       env,
-      () => {},
+      () => {
+        if (cleanupOnExit) this.#cleanup(dirs);
+      },
     );
     if (!preflight) {
       this.#cleanup(dirs);
@@ -994,8 +1039,9 @@ export class CodexCatalogClient {
     if (!complete) {
       // Reclaim through the owned handle's own barrier. Without an exit event
       // the handle stays as the active, unconfirmed process (admission closed).
-      const stopped = await preflight.stop();
-      if (stopped) this.#cleanup(dirs);
+      if (preflight.exited) this.#cleanup(dirs);
+      else cleanupOnExit = true;
+      await preflight.stop();
       return failure(cancelled() ? "service-unavailable" : "scope-unverified");
     }
     const exit = preflight.exitCode;
@@ -1068,6 +1114,12 @@ export class CodexCatalogClient {
       helper.terminate(initialized.reason, false);
       return failure(initialized.reason);
     }
+    // The same stdout chunk may have sealed the helper after settling the
+    // initialize promise. Preserve that cause and send no further frames.
+    if (cancelled() || helper.state !== "starting") {
+      helper.terminate("service-unavailable", false);
+      return failure(helper.endReason ?? "service-unavailable");
+    }
     if (
       !readInitializeResult(initialized.result, {
         codexHome,
@@ -1077,11 +1129,8 @@ export class CodexCatalogClient {
       helper.terminate("endpoint-unavailable", false);
       return failure("endpoint-unavailable");
     }
-    if (this.#closed || session.aborted || helper.state !== "starting") {
-      helper.terminate("service-unavailable", false);
-      return failure("service-unavailable");
-    }
     helper.notify(buildInitializedFrame());
+    if (helper.endReason) return failure(helper.endReason);
     helper.ready();
     return { ok: true, value: helper };
   }
